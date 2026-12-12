@@ -7,7 +7,7 @@
 **Policz prawdziwy zysk ze sprzedaży na Vinted, pilnuj terminów wysyłki
 i pisz ogłoszenia w minutę — prosto z telefonu.**
 
-[![Pobierz APK](https://img.shields.io/badge/%E2%AC%87%EF%B8%8F_Pobierz_APK-najnowsza_wersja-22C55E?style=for-the-badge)](https://github.com/Papryka6235/zyskflip/releases/latest)
+[![Pobierz APK](https://img.shields.io/badge/%E2%AC%87%EF%B8%8F_Pobierz_APK-najnowsza_wersja-22C55E?style=for-the-badge)](https://github.com/Papryka6235/zyskflip/releases/latest/download/zyskflip.apk)
 [![Android 8.0+](https://img.shields.io/badge/Android-8.0%2B-0A1930?style=for-the-badge)](https://github.com/Papryka6235/zyskflip/releases/latest)
 [![Licencja MIT](https://img.shields.io/badge/licencja-MIT-F5B301?style=for-the-badge)](LICENSE)
 
@@ -16,6 +16,25 @@ i pisz ogłoszenia w minutę — prosto z telefonu.**
 > ⚠️ **Aplikacja nieoficjalna** — ZyskFlip nie jest powiązany z Vinted ani przez
 > Vinted wspierany. Nazwa Vinted należy do jej właściciela. Aplikacja nie loguje
 > się na Twoje konto i niczego nie pobiera z Vinted.
+
+## ⬇️ Jak pobrać aplikację
+
+### 👉 [KLIKNIJ TUTAJ, ABY POBRAĆ ZYSKFLIP (plik APK)](https://github.com/Papryka6235/zyskflip/releases/latest/download/zyskflip.apk)
+
+Po kliknięciu linku powyżej plik `zyskflip.apk` pobierze się od razu na telefon lub komputer — nie musisz nic więcej szukać na GitHubie.
+
+**Instalacja krok po kroku:**
+
+1. Kliknij link **„KLIKNIJ TUTAJ, ABY POBRAĆ ZYSKFLIP”** powyżej.
+2. Poczekaj, aż plik `zyskflip.apk` się pobierze (ok. 7 MB).
+3. Otwórz pobrany plik na telefonie z Androidem 8.0 lub nowszym.
+4. Jeśli telefon zapyta o zgodę na instalację z tego źródła, zezwól na nią.
+5. Przy ostrzeżeniu Play Protect wybierz **„Więcej szczegółów” → „Zainstaluj mimo to”**.
+6. Gotowe — otwórz aplikację **ZyskFlip** z ekranu głównego telefonu.
+
+Wszystkie wydania aplikacji znajdziesz też w zakładce
+[**Releases**](https://github.com/Papryka6235/zyskflip/releases) —
+w najnowszym wydaniu, w sekcji **Assets**, jest plik `zyskflip.apk` do pobrania.
 
 ## Zrzuty ekranu
 
