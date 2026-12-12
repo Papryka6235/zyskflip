@@ -1,4 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">ZyskFlip</string>
+    <string name="widget_description">Paczki do nadania dziś i jutro</string>
+    <string name="shortcut_add_item">Dodaj rzecz</string>
+    <string name="shortcut_add_item_long">Dodaj nową rzecz do magazynu</string>
+    <string name="shortcut_calculator">Kalkulator zysku</string>
+    <string name="shortcut_calculator_long">Policz zysk ze sprzedaży</string>
+    <string name="shortcut_offer">Ocena oferty</string>
+    <string name="shortcut_offer_long">Oceń ofertę przed zakupem</string>
+    <string name="shortcut_to_ship">Do wysyłki</string>
+    <string name="shortcut_to_ship_long">Rzeczy do wysyłki i terminy</string>
 </resources>

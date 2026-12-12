@@ -12,6 +12,8 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
@@ -24,7 +26,13 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.util.LruCache
+import android.view.Choreographer
+import android.provider.MediaStore
 import android.provider.Settings
+import androidx.core.content.FileProvider
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -35,6 +43,7 @@ import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.animation.DecelerateInterpolator
 import android.widget.ArrayAdapter
+import android.widget.AutoCompleteTextView
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
@@ -86,6 +95,28 @@ class MainActivity : Activity() {
     private var searchQuery = ""
     private var statusFilter: String? = null
     private var lastProfitShown = 0.0
+    private var onboardingPage = 0
+    private var detailItem: Item? = null
+    private var formPhotoFile = ""
+    private var pendingCameraFile: java.io.File? = null
+    private var photoPreview: ImageView? = null
+    // v1.4: sortowanie i paginacja listy, cofanie usuniecia, zapis w tle
+    private var sortMode: String = ItemSort.DEFAULT
+    private var itemsVisible: Int = ListPaging.PAGE_SIZE
+    private lateinit var rootLayout: FrameLayout
+    private var undoBar: View? = null
+    private var pendingDeleted: Item? = null
+    private var pendingDeletedIndex: Int = -1
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var saveGeneration: Int = 0
+    private var pendingSave: Runnable? = null
+    private val finalizeDeleteRunnable = Runnable { finalizePendingDelete() }
+    // v1.4 O2: cache miniatur/zdjec (maks. 1/8 pamieci aplikacji)
+    private val thumbCache = object : LruCache<String, Bitmap>(
+        (Runtime.getRuntime().maxMemory() / 8).toInt().coerceAtLeast(4 * 1024 * 1024)
+    ) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+    }
 
     private val prefs by lazy { getSharedPreferences("zyskflip", Context.MODE_PRIVATE) }
 
@@ -97,7 +128,10 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         loadItems()
+        sortMode = prefs.getString("sort_mode", ItemSort.DEFAULT) ?: ItemSort.DEFAULT
+        if (sortMode !in ItemSort.ALL) sortMode = ItemSort.DEFAULT
         val root = FrameLayout(this).apply { setBackgroundColor(bg) }
+        rootLayout = root
         content = FrameLayout(this)
         root.addView(content, FrameLayout.LayoutParams(-1, -1))
         navPill = buildNavPill()
@@ -115,105 +149,123 @@ class MainActivity : Activity() {
         }
         setContentView(root)
         rescheduleReminders()
-        showTab(0)
-        // Reklamy Start.io: zgoda UMP/RODO, potem inicjalizacja SDK i preload
-        // formatow. Asynchronicznie, bez blokowania UI; brak reklamy/offline
-        // nie wplywa na dzialanie aplikacji.
-        StartIoRewardedProvider.ensureInit(this) {
-            StartIoAds.preloadNative(this)
-            StartIoAds.preloadInterstitial(this)
-            render()
+        // Aktualizacja z v1.1.1: uzytkownik z danymi nie widzi onboardingu.
+        if (!prefs.contains("onboarding_done") &&
+            (items.isNotEmpty() || prefs.contains("unlock_until"))) {
+            prefs.edit().putBoolean("onboarding_done", true).apply()
         }
-    }
-
-    /** Slot bannera Start.io (dol Pulpitu/Wiecej, nad nawigacja).
-     *  Miejsce zarezerwowane w layoucie (stala wysokosc, UI nie skacze);
-     *  zawartosc ukryta, dopoki reklama sie nie zaladuje. */
-    private fun bannerSlot(): View {
-        val slot = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(-1, dp(72)).apply {
-                topMargin = dp(6)
+        showTab(0)
+        handleLaunchIntent(intent)
+        checkForUpdate()
+        // Reklamy (O9): inicjalizacja odroczona po pierwszej klatce, zeby
+        // nie opozniac zimnego startu. Zgoda UMP/RODO merytorycznie bez
+        // zmian; render po inicjalizacji tylko, gdy zmienil sie stan
+        // odblokowania (bez podwojnego rysowania Pulpitu).
+        val unlockBeforeInit = unlockUntil
+        Choreographer.getInstance().postFrameCallback {
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                StartIoRewardedProvider.ensureInit(this) {
+                    if (unlockUntil != unlockBeforeInit) render()
+                }
             }
         }
-        val label = tv("REKLAMA", 9f, textMuted, bold = true).apply {
-            letterSpacing = 0.18f
-            gravity = Gravity.CENTER
-            visibility = View.INVISIBLE
-        }
-        slot.addView(label)
-        val holder = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(-1, dp(50))
-        }
-        slot.addView(holder)
-        val banner = StartIoAds.bannerView(this) {
-            label.visibility = View.VISIBLE
-            holder.visibility = View.VISIBLE
-        }
-        if (banner != null) {
-            (banner.parent as? ViewGroup)?.removeView(banner)
-            holder.addView(banner, FrameLayout.LayoutParams(dp(320), dp(50),
-                Gravity.CENTER))
-            if (StartIoAds.bannerLoaded) label.visibility = View.VISIBLE
-            else holder.visibility = View.INVISIBLE
-        }
-        return slot
     }
 
-    /** Karta reklamy native Start.io w liscie Rzeczy, oznaczona jako reklama
-     *  i utrzymana w stylu kart aplikacji. */
-    private fun nativeAdCard(ad: com.startapp.sdk.ads.nativead.NativeAdDetails): View {
-        val c = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = rounded(surface, 24, stroke)
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) }
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleLaunchIntent(intent)
+    }
+
+    /** Skroty aplikacji / widzet (F8): dodaj rzecz, kalkulator,
+     *  ocena oferty, rzeczy do wysylki. */
+    private fun handleLaunchIntent(intent: Intent?) {
+        when (intent?.getStringExtra("action")) {
+            "add_item" -> {
+                editingItem = null
+                formPhotoFile = ""
+                subScreen = "formularz"
+                render()
+            }
+            "calculator" -> showTab(1)
+            "offer" -> { tab = 4; subScreen = "ocena"; render() }
+            "to_ship" -> {
+                tab = 2; subScreen = null
+                statusFilter = Status.SOLD_SHIP
+                itemsVisible = ListPaging.PAGE_SIZE
+                render()
+            }
         }
-        val bmp = ad.imageBitmap ?: ad.secondaryImageBitmap
-        if (bmp != null) {
-            c.addView(ImageView(this).apply {
-                setImageBitmap(bmp)
-                scaleType = ImageView.ScaleType.CENTER_CROP
-                layoutParams = LinearLayout.LayoutParams(dp(56), dp(56)).apply {
-                    rightMargin = dp(12)
+    }
+
+    // ------------------------------------------------------------ aktualizacja aplikacji
+
+    /** Jeden request dziennie do pliku wersji na GitHub Pages; offline-safe. */
+    private fun checkForUpdate() {
+        val last = prefs.getLong("update_checked_at", 0L)
+        if (System.currentTimeMillis() - last < 24L * 60 * 60 * 1000) return
+        Thread {
+            try {
+                val conn = java.net.URL("https://papryka6235.github.io/version.json")
+                    .openConnection() as java.net.HttpURLConnection
+                conn.connectTimeout = 5000
+                conn.readTimeout = 5000
+                conn.requestMethod = "GET"
+                if (conn.responseCode == 200) {
+                    val text = conn.inputStream.bufferedReader().use { it.readText() }
+                    val info = UpdateCheck.parse(text)
+                    val current = try {
+                        packageManager.getPackageInfo(packageName, 0).longVersionCode.toInt()
+                    } catch (e: Exception) { 4 }
+                    prefs.edit().putLong("update_checked_at", System.currentTimeMillis()).apply()
+                    if (info != null && UpdateCheck.isNewer(info, current)) {
+                        prefs.edit()
+                            .putInt("update_version_code", info.versionCode)
+                            .putString("update_version_name", info.versionName)
+                            .putString("update_url", info.url)
+                            .putString("update_notes", info.notes)
+                            .apply()
+                        runOnUiThread { if (!isFinishing && !isDestroyed) render() }
+                    }
                 }
-            })
-        }
-        val texts = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
-        }
-        texts.addView(tv("REKLAMA", 9f, gold, bold = true).apply { letterSpacing = 0.18f })
-        texts.addView(tv(ad.title ?: "Reklama", 15f, textMain, bold = true).apply {
-            maxLines = 2
-            setPadding(0, dp(2), 0, 0)
-        })
-        ad.description?.takeIf { it.isNotBlank() }?.let {
-            texts.addView(tv(it, 12.5f, textMuted).apply {
-                maxLines = 2
-                setPadding(0, dp(2), 0, 0)
-            })
-        }
-        c.addView(texts)
-        ad.callToAction?.takeIf { it.isNotBlank() }?.let { cta ->
-            c.addView(tv(cta, 13f, inkOnGold, bold = true).apply {
-                background = goldGradient(14)
-                setPadding(dp(12), dp(8), dp(12), dp(8))
-                maxLines = 1
-            })
-        }
-        ad.registerViewForInteraction(c)
-        return c
+                conn.disconnect()
+            } catch (e: Exception) {
+                // brak sieci / brak pliku wersji: cisza, aplikacja dziala dalej
+            }
+        }.start()
     }
 
-    /** Interstitial tylko po zakonczonej akcji (zapis rzeczy / kopiowanie),
-     *  z limitami 1/5 min i 3/dzien (InterstitialCap). */
-    private fun maybeInterstitialAfterAction() {
-        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-            if (!isFinishing && !isDestroyed) StartIoAds.maybeShowInterstitial(this)
-        }, 700)
+    /** Baner "dostepna aktualizacja" (Pulpit i Wiecej), zamykalny per wersja. */
+    private fun updateBanner(): LinearLayout? {
+        val code = prefs.getInt("update_version_code", 0)
+        if (code <= 0 || code == prefs.getInt("update_dismissed_code", 0)) return null
+        val name = prefs.getString("update_version_name", "") ?: ""
+        val url = prefs.getString("update_url", "") ?: ""
+        val notes = prefs.getString("update_notes", "") ?: ""
+        if (url.isBlank()) return null
+        val c = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = gradientDrawable(
+                intArrayOf(Color.parseColor("#123524"), surface), 24, greenDark)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) }
+        }
+        c.addView(tv("Dostępna aktualizacja ZyskFlip $name", 15.5f, green, bold = true))
+        if (notes.isNotBlank()) c.addView(tv(notes, 13f, textMuted)
+            .apply { setPadding(0, dp(4), 0, dp(10)) })
+        val rowBtns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        rowBtns.addView(smallBtn("Pobierz aktualizację", "download") {
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+            } catch (e: Exception) { toast("Nie udało się otworzyć linku") }
+        }, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(10) })
+        rowBtns.addView(smallBtn("Później", null) {
+            prefs.edit().putInt("update_dismissed_code", code).apply()
+            render()
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        c.addView(rowBtns)
+        return c
     }
 
     // ------------------------------------------------------------ nawigacja
@@ -229,11 +281,14 @@ class MainActivity : Activity() {
         refreshNav()
         content.removeAllViews()
         val screen: View = when {
+            !prefs.getBoolean("onboarding_done", false) -> onboardingScreen()
             subScreen == "formularz" -> itemFormScreen()
+            subScreen == "szczegoly" -> itemDetailScreen()
             subScreen == "statystyki" -> statsScreen()
             subScreen == "szablony" -> templatesScreen()
             subScreen == "prywatnosc" -> privacyScreen()
             subScreen == "ocena" -> offerScreen()
+            subScreen == "plan_zalegajacych" -> stalePlanScreen()
             tab == 0 -> dashboardScreen()
             tab == 1 -> calculatorScreen()
             tab == 2 -> itemsScreen()
@@ -254,7 +309,8 @@ class MainActivity : Activity() {
     private fun animateCardsIn(screen: View) {
         val scroll = screen as? ScrollView ?: return
         val col = scroll.getChildAt(0) as? LinearLayout ?: return
-        for (i in 0 until col.childCount) {
+        // O5: animujemy maks. pierwsze 8 kart; reszta pojawia sie od razu.
+        for (i in 0 until UiPerf.staggerCount(col.childCount)) {
             val child = col.getChildAt(i)
             child.alpha = 0f
             child.translationY = dp(18).toFloat()
@@ -317,15 +373,22 @@ class MainActivity : Activity() {
 
     private fun positionNavIndicator(pillWidth: Int, animate: Boolean) {
         if (pillWidth <= 0) return
-        val slot = (pillWidth - dp(16)) / 5
+        // Szerokosc slotu jako float: dzielenie calkowite gubilo reszte pikseli
+        // i srodek wskaznika rozjezdzal sie ze srodkiem kolumny ikony.
+        val slot = (pillWidth - dp(16)).toFloat() / navLabels.size
         val lp = navIndicator.layoutParams as FrameLayout.LayoutParams
-        lp.width = slot
+        lp.width = Math.round(slot)
         navIndicator.layoutParams = lp
-        val targetX = (dp(8) + slot * tab).toFloat()
+        // Wskaznik ma juz leftMargin dp(8) (jak padding wiersza kolumn), wiec
+        // translationX liczymy od zera. Wczesniej dodawano tu jeszcze dp(8),
+        // przez co zlote wypelnienie uciekalo o 8 dp w prawo od ikony i etykiety
+        // przy kazdej zakladce.
+        val targetX = slot * tab
         if (animate && animationsEnabled()) {
             navIndicator.animate().translationX(targetX).setDuration(280)
                 .setInterpolator(DecelerateInterpolator()).start()
         } else {
+            navIndicator.animate().cancel()
             navIndicator.translationX = targetX
         }
     }
@@ -443,6 +506,8 @@ class MainActivity : Activity() {
                 "wallet" -> { rrect(3.5f, 6f, 20.5f, 18f, 2.5f); path(3.5f, 9.5f, 17f, 9.5f); circle(16.8f, 14f, 1.4f, true) }
                 "percent" -> { line(18.5f, 5f, 5.5f, 19f); circle(7.5f, 7.5f, 2.6f); circle(16.5f, 16.5f, 2.6f) }
                 "clock" -> { circle(12f, 12f, 8.5f); path(12f, 7.5f, 12f, 12f, 15.5f, 14f) }
+                "camera" -> { rrect(3.5f, 7f, 20.5f, 19f, 2.5f); path(8.5f, 7f, 10f, 4.5f, 14f, 4.5f, 15.5f, 7f); circle(12f, 13f, 3.4f) }
+                "image" -> { rrect(3.5f, 5f, 20.5f, 19f, 2.5f); circle(8.5f, 10f, 1.8f, true); path(4f, 18f, 10f, 12.5f, 14f, 16f, 17f, 13.5f, 20f, 18f) }
                 "flame" -> path(12f, 3.5f, 15.5f, 8f, 17.5f, 11.5f, 17.5f, 15f, 14.8f, 19.5f, 9.2f, 19.5f, 6.5f, 15f, 6.5f, 11.5f, 9f, 8f, 12f, 3.5f, close = true)
                 else -> circle(12f, 12f, 6f)
             }
@@ -623,6 +688,35 @@ class MainActivity : Activity() {
         layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) }
     }
 
+    /** Pole z autouzupelnianiem z wlasnej historii (F4: marka/zrodlo/miejsce). */
+    private fun autoInput(hint: String, initial: String = "",
+                          suggestions: List<String>): AutoCompleteTextView =
+        AutoCompleteTextView(this).apply {
+            this.hint = hint
+            setText(initial)
+            setHintTextColor(Color.parseColor("#6E6A82"))
+            setTextColor(textMain)
+            textSize = 16f
+            background = rounded(surface2, 18, stroke)
+            setPadding(dp(15), dp(13), dp(15), dp(13))
+            minHeight = dp(52)
+            inputType = InputType.TYPE_CLASS_TEXT
+            threshold = 1
+            setDropDownBackgroundDrawable(rounded(surface2, 18, stroke))
+            val adapter = object : ArrayAdapter<String>(
+                this@MainActivity, android.R.layout.simple_dropdown_item_1line, suggestions
+            ) {
+                override fun getView(pos: Int, convertView: View?, parent: ViewGroup): View {
+                    val v = super.getView(pos, convertView, parent) as TextView
+                    v.setTextColor(textMain); v.textSize = 15.5f
+                    v.setPadding(dp(15), dp(12), dp(15), dp(12))
+                    return v
+                }
+            }
+            setAdapter(adapter)
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) }
+        }
+
     private fun labeled(col: LinearLayout, label: String, field: View) {
         col.addView(tv(label, 12.5f, textMuted, bold = true).apply {
             letterSpacing = 0.04f
@@ -748,7 +842,6 @@ class MainActivity : Activity() {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText(label, text))
         toast("Skopiowano")
-        maybeInterstitialAfterAction()
     }
 
     private fun shareText(text: String) {
@@ -774,19 +867,45 @@ class MainActivity : Activity() {
         AdsConfig.provider.show(this,
             onReward = {
                 unlockUntil = Unlock.grant(unlockUntil)
+                prefs.edit().putString("unlock_source", "reklama").apply()
                 toast("Rozbudowane dane odblokowane na 24 godziny")
+                render()
+            },
+            onUnavailable = {
+                // Plan B: reklama rewarded niedostepna (Start.io i AdMob nie
+                // zwrocily reklamy) - awaryjne darmowe odblokowanie na 24 h.
+                // Nie jest to nagroda za klikniecie reklamy.
+                AlertDialog.Builder(this)
+                    .setTitle("Reklama chwilowo niedostępna")
+                    .setMessage(EmergencyUnlock.MESSAGE)
+                    .setPositiveButton("Odblokuj awaryjnie na 24 h za darmo") { _, _ ->
+                        unlockUntil = EmergencyUnlock.grant(unlockUntil)
+                        prefs.edit().putString("unlock_source", "awaryjne").apply()
+                        toast("Rozbudowane dane odblokowane awaryjnie na 24 godziny")
+                        render()
+                    }
+                    .setNegativeButton("Nie teraz", null)
+                    .show()
+            })
+    }
+
+    /** Dobrowolne wsparcie tworcy (v1.3, zakladka Wiecej): reklama rewarded,
+     *  po obejrzeniu do konca realna nagroda - rozbudowane dane na 24 h.
+     *  Reklama niedostepna = tylko komunikat, bez awaryjnego odblokowania. */
+    private fun requestSupport() {
+        toast("Ładowanie reklamy…")
+        AdsConfig.provider.show(this,
+            onReward = {
+                unlockUntil = SupportAd.grant(unlockUntil)
+                prefs.edit().putString("unlock_source", "wsparcie").apply()
+                toast(SupportAd.THANKS)
                 render()
             },
             onUnavailable = {
                 AlertDialog.Builder(this)
                     .setTitle("Reklama chwilowo niedostępna")
-                    .setMessage(
-                        "Nie udało się załadować reklamy (brak internetu albo reklamy " +
-                            "jeszcze się nie wypełniają — nowa aplikacja może potrzebować " +
-                            "weryfikacji app-ads.txt).\n\n" +
-                            "Klasyczne dane działają dalej za darmo. Spróbuj ponownie później."
-                    )
-                    .setPositiveButton("OK", null)
+                    .setMessage(SupportAd.UNAVAILABLE)
+                    .setPositiveButton("Rozumiem", null)
                     .show()
             })
     }
@@ -867,9 +986,207 @@ class MainActivity : Activity() {
         else (BackupJson.decode(raw)?.toMutableList() ?: mutableListOf())
     }
 
-    private fun saveItems() {
-        prefs.edit().putString("items", BackupJson.encode(items)).apply()
-        rescheduleReminders()
+    /**
+     * Zapis magazynu (O6): kodowanie JSON i zapis w tle z debounce,
+     * na migawce danych (kopia rzeczy), zeby nie blokowac UI przy
+     * duzym magazynie. Przy okazji zapisuje gotowe podsumowanie
+     * widzetu, zeby widzet nie dekodowal calego JSON. Flush w onPause.
+     */
+    private fun saveItems(immediate: Boolean = false) {
+        val snapshot = items.map {
+            it.copy(priceHistory = it.priceHistory.toMutableList(), photoData = "")
+        }
+        val summary = ShipWidget.summary(snapshot)
+        val generation = ++saveGeneration
+        pendingSave?.let { mainHandler.removeCallbacks(it) }
+        val task = Runnable {
+            Thread {
+                try {
+                    prefs.edit()
+                        .putString("items", BackupJson.encode(snapshot))
+                        .putString("widget_label", ShipWidget.label(summary))
+                        .putString("widget_names", summary.firstNames.joinToString(", "))
+                        .apply()
+                    if (generation == saveGeneration) {
+                        rescheduleReminders(snapshot)
+                        ShipWidgetProvider.refreshAll(this)
+                    }
+                } catch (e: Exception) {
+                    // zapis w tle nie moze wywalic aplikacji
+                }
+            }.start()
+        }
+        pendingSave = task
+        if (immediate) task.run()
+        else mainHandler.postDelayed(task, UiPerf.SAVE_DEBOUNCE_MS)
+    }
+
+    override fun onPause() {
+        // Flush zapisu z debounce, zeby dane nie zginely przy zamknieciu.
+        pendingSave?.let { mainHandler.removeCallbacks(it); it.run() }
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        finalizePendingDelete()
+        super.onDestroy()
+    }
+
+    // ------------------------------------------------------------ cofanie usuniecia (F9)
+
+    private fun deleteItemWithUndo(item: Item) {
+        finalizePendingDelete()
+        val index = items.indexOf(item)
+        if (index < 0) return
+        items.removeAt(index)
+        pendingDeleted = item
+        pendingDeletedIndex = index
+        saveItems()
+        render()
+        showUndoBar(item)
+        mainHandler.postDelayed(finalizeDeleteRunnable, 6000)
+    }
+
+    private fun undoDelete() {
+        val item = pendingDeleted ?: return
+        mainHandler.removeCallbacks(finalizeDeleteRunnable)
+        pendingDeleted = null
+        items.add(pendingDeletedIndex.coerceIn(0, items.size), item)
+        hideUndoBar()
+        saveItems()
+        render()
+        toast("Przywrócono rzecz")
+    }
+
+    /** Po uplywie czasu na cofniecie: kasujemy zdjecie i miniature. */
+    private fun finalizePendingDelete() {
+        val item = pendingDeleted ?: return
+        pendingDeleted = null
+        mainHandler.removeCallbacks(finalizeDeleteRunnable)
+        hideUndoBar()
+        deletePhotoFiles(item.photoFile)
+    }
+
+    private fun showUndoBar(item: Item) {
+        hideUndoBar()
+        if (!::rootLayout.isInitialized) return
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(surface2, 20, goldDeep)
+            setPadding(dp(16), dp(10), dp(10), dp(10))
+            elevation = dp(10).toFloat()
+        }
+        bar.addView(tv("Usunięto „${item.name.ifBlank { "rzecz" }}”", 14.5f, textMain),
+            LinearLayout.LayoutParams(0, -2, 1f))
+        bar.addView(smallBtn("Cofnij", "check") { undoDelete() })
+        rootLayout.addView(bar, FrameLayout.LayoutParams(-1, -2).apply {
+            gravity = Gravity.BOTTOM
+            leftMargin = dp(16); rightMargin = dp(16); bottomMargin = dp(100)
+        })
+        undoBar = bar
+    }
+
+    private fun hideUndoBar() {
+        undoBar?.let { if (::rootLayout.isInitialized) rootLayout.removeView(it) }
+        undoBar = null
+    }
+
+    /** Kasuje zdjecie rzeczy wraz z miniatura i wpisami cache. */
+    private fun deletePhotoFiles(fileName: String) {
+        if (fileName.isBlank()) return
+        try { java.io.File(photosDir(), fileName).delete() } catch (e: Exception) { }
+        try {
+            java.io.File(photosDir(), ThumbSpec.thumbFileName(fileName)).delete()
+        } catch (e: Exception) { }
+        thumbCache.remove("$fileName@${ThumbSpec.THUMB_MAX_PX}")
+        thumbCache.remove("$fileName@${ThumbSpec.PHOTO_MAX_PX}")
+    }
+
+    /** Karta mini-statusu DAC7 (F1, darmowa): liczby roku i progi. */
+    private fun miniDacCard(): LinearLayout {
+        val basic = BasicStatsCalc.compute(items)
+        val c = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(surface, 24, stroke)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) }
+        }
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        head.addView(icon("shield", gold, 21).apply {
+            (layoutParams as LinearLayout.LayoutParams).rightMargin = dp(9)
+        })
+        head.addView(tv("Sprzedaż w tym roku (DAC7)", 15.5f, textMain, bold = true),
+            LinearLayout.LayoutParams(0, -2, 1f))
+        head.addView(chip("za darmo", green))
+        c.addView(head)
+        c.addView(tv(BasicStatsCalc.miniDac7Label(basic), 13.5f, textMuted)
+            .apply { setPadding(0, dp(8), 0, 0) })
+        return c
+    }
+
+    // ------------------------------------------------------------ onboarding (v1.2)
+
+    private fun onboardingScreen(): View = screenScroll {
+        val pages = listOf(
+            Triple("Policz prawdziwy zysk",
+                "Na Vinted sprzedający nie płaci prowizji — dostajesz 100% swojej ceny. " +
+                    "Kalkulator policzy zysk na czysto, marżę i cenę minimalną, " +
+                    "a ocena oferty podpowie, czy warto kupić rzecz do odsprzedaży.",
+                "calc"),
+            Triple("Pilnuj magazynu i wysyłek",
+                "Dodawaj rzeczy ze zdjęciem, źródłem zakupu i miejscem przechowywania. " +
+                    "ZyskFlip przypomni o terminie nadania paczki i podpowie obniżkę, " +
+                    "gdy ogłoszenie zalega.",
+                "box"),
+            Triple("Twoje dane, Twoje konto",
+                "Bez logowania na Vinted i bez automatyzacji — konto jest bezpieczne, " +
+                    "a dane zostają na telefonie. Klasyczne funkcje są zawsze za darmo; " +
+                    "rozbudowane odblokowujesz jedną reklamą z nagrodą na 24 godziny.",
+                "shield")
+        )
+        val (title, body, iconKind) = pages[onboardingPage.coerceIn(0, pages.lastIndex)]
+        header(this, "Witaj w ZyskFlip")
+        val c = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            background = gradientDrawable(
+                intArrayOf(Color.parseColor("#241B04"), surface), 28, goldDeep)
+            setPadding(dp(24), dp(26), dp(24), dp(22))
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(16) }
+        }
+        c.addView(icon(iconKind, goldLight, 54).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(54), dp(54))
+        })
+        c.addView(tv(title, 22f, textMain, bold = true).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(16), 0, dp(10))
+        })
+        c.addView(tv(body, 15f, textMuted).apply { gravity = Gravity.CENTER })
+        c.addView(tv("${onboardingPage + 1} / ${pages.size}", 13f, gold, bold = true).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(18), 0, 0)
+        })
+        addView(c)
+        if (onboardingPage < pages.lastIndex) {
+            addView(btn("Dalej", iconKind = "spark") { onboardingPage++; render() })
+            addView(btn("Pomiń", primary = false) {
+                prefs.edit().putBoolean("onboarding_done", true).apply()
+                render()
+            })
+        } else {
+            addView(btn("Dodaj pierwszą rzecz", iconKind = "plus") {
+                prefs.edit().putBoolean("onboarding_done", true).apply()
+                editingItem = null; formPhotoFile = ""; subScreen = "formularz"; render()
+            })
+            addView(btn("Zacznij od Pulpitu", primary = false) {
+                prefs.edit().putBoolean("onboarding_done", true).apply()
+                showTab(0)
+            })
+        }
     }
 
     private fun sampleItems(): List<Item> {
@@ -1003,7 +1320,35 @@ class MainActivity : Activity() {
 
     private fun dashboardScreen(): View = screenScroll {
         header(this, "Cześć, sprzedawco", "Twój zysk, terminy wysyłki i zalegające ogłoszenia w jednym miejscu.")
+        updateBanner()?.let { addView(it) }
         unlockStatusCard()?.let { addView(it) }
+        if (BackupReminder.isDue(items.count { !it.sample },
+                prefs.getLong("last_backup_at", 0L),
+                prefs.getLong("backup_snooze_until", 0L))) {
+            val bc = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                background = rounded(surface, 24, stroke)
+                setPadding(dp(16), dp(14), dp(16), dp(14))
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) }
+            }
+            bc.addView(tv("Zrób kopię zapasową", 15.5f, textMain, bold = true))
+            bc.addView(tv(
+                "Dane są tylko na tym telefonie. Darmowa kopia JSON chroni magazyn " +
+                    "przed utratą telefonu.",
+                13f, textMuted).apply { setPadding(0, dp(4), 0, dp(10)) })
+            val brow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            brow.addView(smallBtn("Eksportuj kopię (za darmo)", "download") { exportBackup() },
+                LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(10) })
+            brow.addView(smallBtn("Za 7 dni", null) {
+                prefs.edit().putLong("backup_snooze_until",
+                    System.currentTimeMillis() + BackupReminder.SNOOZE_MS).apply()
+                render()
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            bc.addView(brow)
+            addView(bc)
+        }
         if (items.isEmpty()) {
             val c = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
@@ -1029,8 +1374,8 @@ class MainActivity : Activity() {
                 gravity = Gravity.CENTER
                 setPadding(0, 0, 0, dp(16))
             })
-            c.addView(btn("Dodaj rzecz", iconKind = "plus") {
-                editingItem = null; subScreen = "formularz"; render()
+            c.addView(btn("Dodaj pierwszą rzecz", iconKind = "plus") {
+                editingItem = null; formPhotoFile = ""; subScreen = "formularz"; render()
             })
             c.addView(btn("Wczytaj przykładowe dane", primary = false, iconKind = "spark") {
                 items.addAll(sampleItems()); saveItems(); render()
@@ -1091,7 +1436,31 @@ class MainActivity : Activity() {
                 statTile("ZAINWESTOWANE", Fmt.zl(stats.invested), "wallet", blue),
                 statTile("PRZEWIDYWANY ZYSK", Fmt.zl(stats.expectedProfit), "chart",
                     green, profitColor(stats.expectedProfit))
-            ).apply { (layoutParams as LinearLayout.LayoutParams).bottomMargin = dp(4) })
+            ).apply { (layoutParams as LinearLayout.LayoutParams).bottomMargin = dp(10) })
+            // F10: statystyki podstawowe za darmo (2 liczby, bez wykresow premium)
+            val basic = BasicStatsCalc.compute(items)
+            addView(row(
+                statTile("SPRZEDANE W MIESIĄCU", basic.soldThisMonth.toString(),
+                    "check", blue),
+                statTile("ZYSK W TYM TYGODNIU", Fmt.zl(basic.profitThisWeek),
+                    "chart", green, profitColor(basic.profitThisWeek))
+            ).apply { (layoutParams as LinearLayout.LayoutParams).bottomMargin = dp(14) })
+            // F1: mini-status DAC7 za darmo
+            addView(miniDacCard())
+            // Cele miesiaca: tylko gdy rozbudowane aktywne i cel ustawiony
+            val goalProfit = Fmt.parse(prefs.getString("goal_profit", "") ?: "")
+            if (isUnlocked() && goalProfit > 0) {
+                val prog = Goals.progress(monthProfit, goalProfit)
+                val gc = card()
+                gc.addView(tv("Cel zysku w tym miesiącu", 15.5f, textMain, bold = true))
+                gc.addView(tv(
+                    "${Fmt.zl(monthProfit)} z ${Fmt.zl(goalProfit)}" +
+                        if (prog.reached) " — cel osiągnięty!" 
+                        else " — brakuje ${Fmt.zl(prog.remaining)}",
+                    14f, goldLight, bold = true).apply { setPadding(0, dp(6), 0, 0) })
+                gc.addView(progressBar(prog.fraction, if (prog.reached) green else gold))
+                addView(gc)
+            }
 
             val toShip = items.filter { it.status == Status.SOLD_SHIP }
                 .sortedBy { ShipDeadline.deadline(it.soldAt) }
@@ -1107,6 +1476,28 @@ class MainActivity : Activity() {
                     13f, textMuted
                 ).apply { setPadding(0, 0, 0, dp(10)) })
                 for (item in stale.take(5)) addView(itemCard(item))
+                // Plan akcji (rozbudowane); podstawowe ostrzezenie wyzej darmowe
+                addView(smallBtn(
+                    if (isUnlocked()) "Plan akcji dla zalegających"
+                    else "Plan akcji dla zalegających (rozbudowane)", "flame") {
+                    if (isUnlocked()) { subScreen = "plan_zalegajacych"; render() }
+                    else AlertDialog.Builder(this@MainActivity)
+                        .setTitle("Plan akcji — rozbudowane dane")
+                        .setMessage(
+                            "Zbiorczy plan dla zalegających ogłoszeń: obniż do konkretnej " +
+                                "ceny, odśwież, połącz w zestaw, rozważ Podbicie.\n\n" +
+                                "Jedna reklama z nagrodą odblokowuje wszystkie " +
+                                "rozbudowane dane na 24 godziny. Lista zalegających " +
+                                "powyżej działa zawsze za darmo.")
+                        .setPositiveButton("Obejrzyj reklamę i odblokuj na 24 godziny") { _, _ ->
+                            requestUnlock()
+                        }
+                        .setNegativeButton("Nie teraz", null)
+                        .show()
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(-1, -2)
+                        .apply { bottomMargin = dp(14) }
+                })
             }
         }
         sectionTitle(this, "Szybkie akcje")
@@ -1114,13 +1505,20 @@ class MainActivity : Activity() {
             smallBtn("Policz zysk", "calc") { showTab(1) },
             smallBtn("Oceń ofertę", "percent") { subScreen = "ocena"; render() }
         ).apply { (layoutParams as LinearLayout.LayoutParams).bottomMargin = dp(10) })
-        addView(row(
-            smallBtn("Dodaj rzecz", "plus") {
-                editingItem = null; subScreen = "formularz"; render()
-            },
-            smallBtn("Ogłoszenie", "pen") { showTab(3) }
-        ))
-        addView(bannerSlot())
+        // Pusty magazyn: przycisk dodawania jest tylko w karcie pustego
+        // stanu wyzej, wiec w szybkich akcjach zostaje samo Ogłoszenie.
+        if (AddButtonVisibility.showRegularAdd(items.size)) {
+            addView(row(
+                smallBtn("Dodaj rzecz", "plus") {
+                    editingItem = null; subScreen = "formularz"; render()
+                },
+                smallBtn("Ogłoszenie", "pen") { showTab(3) }
+            ))
+        } else {
+            addView(row(
+                smallBtn("Ogłoszenie", "pen") { showTab(3) }
+            ))
+        }
     }
 
     // ------------------------------------------------------------ Kalkulator
@@ -1435,7 +1833,13 @@ class MainActivity : Activity() {
         val condSp = spinner(Conditions.ALL, "Bardzo dobry")
         val costsF = input("np. 5 (pranie, pakowanie, dojazd)", numeric = true)
         val targetF = input("np. 30", "30", numeric = true)
+        // Ocena v2 (rozbudowane): rezerwa negocjacji i koszt Podbicia
+        val reserveF = input("np. 10",
+            prefs.getString("offer_reserve_pct", "10") ?: "10", numeric = true)
+        val promoF = input("np. 4,99",
+            prefs.getString("offer_promo", "") ?: "", numeric = true)
         val resultCard = card(28)
+        val v2Card = card(28)
 
         fun refresh() {
             val r = OfferEval.evaluate(
@@ -1487,13 +1891,63 @@ class MainActivity : Activity() {
                     "Prawdziwa cena zależy od marki, rozmiaru i popytu.",
                 12f, textMuted
             ).apply { setPadding(0, dp(10), 0, 0) })
+
+            // Ocena oferty v2 (rozbudowane): tabela marz, rezerwa, werdykt
+            if (isUnlocked()) {
+                prefs.edit()
+                    .putString("offer_reserve_pct", reserveF.text.toString())
+                    .putString("offer_promo", promoF.text.toString())
+                    .apply()
+                val v2 = OfferEvalV2.evaluate(
+                    offerPrice = Fmt.parse(offerF.text.toString()),
+                    resalePrice = r.suggestedMid,
+                    costs = Fmt.parse(costsF.text.toString()),
+                    targetProfit = Fmt.parse(targetF.text.toString()),
+                    negotiationReservePct = Fmt.parse(reserveF.text.toString()),
+                    promotionCost = Fmt.parse(promoF.text.toString())
+                )
+                v2Card.removeAllViews()
+                v2Card.background = gradientDrawable(
+                    intArrayOf(Color.parseColor("#241B04"), surface), 28, goldDeep)
+                v2Card.addView(tv("Ocena oferty v2", 17f, textMain, bold = true))
+                v2Card.addView(tv(v2.verdict, 16f,
+                    when {
+                        v2.verdict.startsWith("Kup teraz") -> green
+                        v2.verdict.startsWith("Negocjuj") -> goldLight
+                        v2.verdict.startsWith("Odpuść") -> red
+                        else -> textMuted
+                    }, bold = true).apply { setPadding(0, dp(8), 0, dp(6)) })
+                fun v2line(label: String, value: String, bold: Boolean = false) {
+                    val rowL = LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        setPadding(0, dp(4), 0, dp(4))
+                    }
+                    rowL.addView(tv(label, 14f, textMuted),
+                        LinearLayout.LayoutParams(0, -2, 1f))
+                    rowL.addView(tv(value, 15f, if (bold) goldLight else textMain, bold))
+                    v2Card.addView(rowL)
+                }
+                v2Card.addView(tv("Maks. cena zakupu dla marży (zysk / cena odsprzedaży):",
+                    13f, textMuted, bold = true).apply { setPadding(0, dp(6), 0, dp(2)) })
+                for ((margin, maxBuy) in v2.marginTable) {
+                    v2line("Marża ${margin.toInt()}%", Fmt.zl(maxBuy))
+                }
+                v2line("Rezerwa na negocjacje", Fmt.zl(v2.negotiationReserve))
+                v2line("Maks. zakup z rezerwą i Podbiciem",
+                    Fmt.zl(v2.maxBuyWithReserve), bold = true)
+                v2Card.addView(tv(
+                    "Szacunek, nie gwarancja zysku. Cena odsprzedaży to środek " +
+                        "widełek wg stanu rzeczy.",
+                    12f, textMuted).apply { setPadding(0, dp(10), 0, 0) })
+            }
         }
         val watcher = object : TextWatcher {
             override fun afterTextChanged(s: Editable?) { refresh() }
             override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
             override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
         }
-        listOf(offerF, shopF, costsF, targetF).forEach { it.addTextChangedListener(watcher) }
+        listOf(offerF, shopF, costsF, targetF, reserveF, promoF)
+            .forEach { it.addTextChangedListener(watcher) }
         condSp.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
             override fun onItemSelected(p: android.widget.AdapterView<*>?, v: View?, pos: Int, id: Long) = refresh()
             override fun onNothingSelected(p: android.widget.AdapterView<*>?) {}
@@ -1510,6 +1964,47 @@ class MainActivity : Activity() {
             labeledField("Docelowy zysk (zł)", targetF)
         ))
         addView(resultCard)
+        sectionTitle(this, "Rozbudowane dane")
+        if (isUnlocked()) {
+            unlockStatusCard()?.let { addView(it) }
+            addView(row(
+                labeledField("Rezerwa na negocjacje %", reserveF),
+                labeledField("Podbicie (zł, opcjonalnie)", promoF)
+            ))
+            addView(v2Card)
+            addView(btn("Zapisz do magazynu jednym tapnięciem", iconKind = "plus") {
+                val offer = Fmt.parse(offerF.text.toString())
+                if (offer <= 0) { toast("Wpisz cenę oferty"); return@btn }
+                val r = OfferEval.evaluate(
+                    offer, Fmt.parse(shopF.text.toString()),
+                    condSp.selectedItem.toString(), Fmt.parse(costsF.text.toString()),
+                    Fmt.parse(targetF.text.toString()))
+                val item = Item(
+                    name = nameF.text.toString().trim()
+                        .ifBlank { "Rzecz z oceny oferty" },
+                    buyPrice = offer,
+                    costs = Fmt.parse(costsF.text.toString()),
+                    listPrice = r.suggestedMid,
+                    condition = condSp.selectedItem.toString(),
+                    status = Status.PREPARE,
+                    notes = "Ocena oferty v2: ${r.verdict}, cena sklepowa " +
+                        Fmt.zl(Fmt.parse(shopF.text.toString()))
+                )
+                if (item.listPrice > 0) PriceHistory.record(item, item.listPrice)
+                items.add(item)
+                saveItems()
+                toast("Zapisano do magazynu")
+                tab = 2; subScreen = null; render()
+            })
+        } else {
+            addView(unlockCard(
+                "Ocena oferty v2",
+                "Tabela maks. ceny zakupu dla marży 25/35/45/55%, rezerwa na " +
+                    "negocjacje i Podbicie, werdykt „kup teraz / negocjuj do X / " +
+                    "odpuść” oraz zapis do magazynu jednym tapnięciem.\n\n" +
+                    "Podstawowa ocena oferty powyżej działa zawsze za darmo."
+            ))
+        }
         addView(btn("Zapisz do magazynu jako „Do przygotowania”", iconKind = "box") {
             val r = OfferEval.evaluate(
                 Fmt.parse(offerF.text.toString()), Fmt.parse(shopF.text.toString()),
@@ -1543,8 +2038,90 @@ class MainActivity : Activity() {
         else -> textMuted
     }
 
+    /** Dekodowanie dwuprzebiegowe z inSampleSize (O8): najpierw wymiary,
+     *  potem obraz w rozdzielczosci bliskiej docelowej - bez OOM na
+     *  zdjeciach 50 MP. */
+    private fun decodeSampledFile(file: java.io.File, maxPx: Int): Bitmap? = try {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = ThumbSpec.sampleSize(bounds.outWidth, bounds.outHeight, maxPx)
+        }
+        BitmapFactory.decodeFile(file.absolutePath, opts)
+    } catch (e: Exception) { null }
+
+    private fun decodeSampledStream(
+        open: () -> java.io.InputStream?, maxPx: Int
+    ): Bitmap? = try {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        open()?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = ThumbSpec.sampleSize(bounds.outWidth, bounds.outHeight, maxPx)
+        }
+        open()?.use { BitmapFactory.decodeStream(it, null, opts) }
+    } catch (e: Exception) { null }
+
+    /**
+     * Laduje zdjecie/miniature w tle z LruCache (O2). Dla miniatury
+     * (320 px) tworzy plik thumb_ obok zdjecia, jesli jeszcze nie istnieje
+     * (np. zdjecia sprzed v1.4 albo z kopii zapasowej).
+     */
+    private fun loadPhotoAsync(iv: ImageView, fileName: String, maxPx: Int) {
+        if (fileName.isBlank()) { iv.visibility = View.GONE; return }
+        val key = "$fileName@$maxPx"
+        iv.tag = key
+        thumbCache.get(key)?.let {
+            iv.setImageBitmap(it); iv.visibility = View.VISIBLE; return
+        }
+        Thread {
+            val bmp = try {
+                val full = java.io.File(photosDir(), fileName)
+                if (!full.exists()) null
+                else if (maxPx <= ThumbSpec.THUMB_MAX_PX) {
+                    val thumb = java.io.File(photosDir(), ThumbSpec.thumbFileName(fileName))
+                    if (!thumb.exists()) {
+                        decodeSampledFile(full, ThumbSpec.THUMB_MAX_PX)?.let { decoded ->
+                            val scale = minOf(1f, ThumbSpec.THUMB_MAX_PX.toFloat() /
+                                maxOf(decoded.width, decoded.height))
+                            val scaled = if (scale < 1f) Bitmap.createScaledBitmap(
+                                decoded,
+                                (decoded.width * scale).toInt().coerceAtLeast(1),
+                                (decoded.height * scale).toInt().coerceAtLeast(1), true)
+                            else decoded
+                            java.io.FileOutputStream(thumb).use { out ->
+                                scaled.compress(Bitmap.CompressFormat.JPEG, 70, out)
+                            }
+                        }
+                    }
+                    if (thumb.exists()) decodeSampledFile(thumb, ThumbSpec.THUMB_MAX_PX)
+                    else decodeSampledFile(full, ThumbSpec.THUMB_MAX_PX)
+                } else decodeSampledFile(full, maxPx)
+            } catch (e: Exception) { null }
+            if (bmp != null) {
+                thumbCache.put(key, bmp)
+                mainHandler.post {
+                    if (iv.tag == key) {
+                        iv.setImageBitmap(bmp); iv.visibility = View.VISIBLE
+                    }
+                }
+            }
+        }.start()
+    }
+
     private fun itemCard(item: Item): LinearLayout {
         val c = card(24)
+        if (item.photoFile.isNotBlank()) {
+            val iv = ImageView(this).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                contentDescription = "Zdjęcie: ${item.name}"
+                background = rounded(surface2, 18, stroke)
+                layoutParams = LinearLayout.LayoutParams(-1, dp(150)).apply {
+                    bottomMargin = dp(12)
+                }
+            }
+            c.addView(iv)
+            loadPhotoAsync(iv, item.photoFile, ThumbSpec.THUMB_MAX_PX)
+        }
         val titleRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1578,6 +2155,21 @@ class MainActivity : Activity() {
         else
             "Cena wystawienia ${Fmt.zl(item.listPrice)} • koszty ${Fmt.zl(item.totalCosts)}"
         c.addView(tv(priceLine, 13f, textMuted))
+        val meta = listOf(
+            item.source.takeIf { it.isNotBlank() }?.let { "Źródło: $it" },
+            item.storage.takeIf { it.isNotBlank() }?.let { "Miejsce: $it" }
+        ).filterNotNull().joinToString(" • ")
+        if (meta.isNotEmpty()) c.addView(tv(meta, 12.5f, textMuted)
+            .apply { setPadding(0, dp(4), 0, 0) })
+        // F2: prosty podglad historii ceny za darmo
+        PriceHistoryPreview.label(item)?.let { history ->
+            val lastChange = PriceHistoryPreview.lastChangeLabel(item)
+            c.addView(tv(
+                "Historia ceny: $history" +
+                    if (lastChange != null) " • $lastChange" else "",
+                12.5f, textMuted
+            ).apply { setPadding(0, dp(4), 0, 0) })
+        }
 
         when {
             item.status == Status.SOLD_SHIP -> {
@@ -1606,17 +2198,18 @@ class MainActivity : Activity() {
                 c.addView(progressBar(elapsed.toFloat() / total,
                     if (urgent) red else amber))
             }
-            item.isStale30() -> {
+            item.isStale30() || item.isStale14() -> {
+                val staleColor = if (item.isStale30()) red else amber
+                val advice = StaleAction.advice(item)
                 c.addView(tv(
-                    "Wystawione ${item.daysListed()} dni — rozważ obniżkę lub Podbicie",
-                    14f, red, bold = true).apply { setPadding(0, dp(9), 0, 0) })
-                c.addView(progressBar(1f, red))
-            }
-            item.isStale14() -> {
-                c.addView(tv(
-                    "Wystawione ${item.daysListed()} dni — rozważ obniżkę lub Podbicie",
-                    14f, amber, bold = true).apply { setPadding(0, dp(9), 0, 0) })
-                c.addView(progressBar(item.daysListed() / 30f, amber))
+                    "Wystawione ${item.daysListed()} dni — podpowiedź: obniż do " +
+                        "${Fmt.zl(advice.suggestedPrice)}" +
+                        if (advice.discountPct > 0.5)
+                            " (-${Fmt.pct(advice.discountPct)}, zysk ${Fmt.zl(advice.profitAtSuggested)})"
+                        else " (cena minimalna)",
+                    14f, staleColor, bold = true).apply { setPadding(0, dp(9), 0, 0) })
+                c.addView(progressBar(
+                    if (item.isStale30()) 1f else item.daysListed() / 30f, staleColor))
             }
             item.status == Status.LISTED && item.listedAt > 0 -> {
                 c.addView(tv("Wystawione ${item.daysListed()} dni temu", 13f, textMuted)
@@ -1631,23 +2224,50 @@ class MainActivity : Activity() {
     }
 
     private fun itemActions(item: Item) {
-        val options = mutableListOf("Edytuj", "Zmień status")
-        if (item.status == Status.LISTED) options += "Kalkulator obniżki (-10/-20/-30%)"
+        val options = mutableListOf("Szczegóły i historia ceny", "Edytuj",
+            "Duplikuj rzecz", "Zmień status")
+        if (item.status == Status.LISTED) {
+            options += "Kalkulator obniżki (-10/-20/-30%)"
+            options += "Checklista odświeżenia ogłoszenia"
+        }
         options += "Usuń"
         AlertDialog.Builder(this)
             .setTitle(listOf(item.brand, item.name).filter { it.isNotBlank() }
                 .joinToString(" ").ifBlank { "Rzecz" })
             .setItems(options.toTypedArray()) { _, which ->
                 when (options[which]) {
-                    "Edytuj" -> { editingItem = item; subScreen = "formularz"; render() }
+                    "Szczegóły i historia ceny" -> {
+                        detailItem = item; subScreen = "szczegoly"; render()
+                    }
+                    "Checklista odświeżenia ogłoszenia" -> AlertDialog.Builder(this)
+                        .setTitle("Odśwież ogłoszenie")
+                        .setMessage(StaleAction.refreshChecklist
+                            .joinToString("\n") { "• $it" } +
+                            "\n\nZmiany wprowadź ręcznie w ogłoszeniu na Vinted.")
+                        .setPositiveButton("OK", null)
+                        .show()
+                    "Edytuj" -> {
+                        editingItem = item; formPhotoFile = item.photoFile
+                        subScreen = "formularz"; render()
+                    }
+                    "Duplikuj rzecz" -> {
+                        // Kopia trafia do magazynu dopiero po zapisaniu
+                        // formularza (Anuluj = brak kopii).
+                        val copy = ItemDuplicator.duplicate(
+                            item, System.currentTimeMillis())
+                        editingItem = copy
+                        formPhotoFile = ""
+                        subScreen = "formularz"
+                        render()
+                        toast("Zduplikowano — uzupełnij nazwę i zdjęcie kopii")
+                    }
                     "Zmień status" -> changeStatus(item)
                     "Kalkulator obniżki (-10/-20/-30%)" -> discountDialog(item)
                     "Usuń" -> AlertDialog.Builder(this)
                         .setTitle("Usunąć rzecz?")
-                        .setMessage("„${item.name}” zniknie z magazynu. Tej operacji nie cofniesz.")
-                        .setPositiveButton("Usuń") { _, _ ->
-                            items.remove(item); saveItems(); render(); toast("Usunięto")
-                        }
+                        .setMessage("„${item.name}” zniknie z magazynu. " +
+                            "Przez kilka sekund będziesz mógł cofnąć usunięcie.")
+                        .setPositiveButton("Usuń") { _, _ -> deleteItemWithUndo(item) }
                         .setNegativeButton("Anuluj", null)
                         .show()
                 }
@@ -1694,16 +2314,25 @@ class MainActivity : Activity() {
             val (newPrice, newProfit) = Calc.afterDiscount(item.listPrice, item.totalCosts, pct)
             sb.append("-${pct.toInt()}% → ${Fmt.zl(newPrice)} (zysk ${Fmt.zl(newProfit)})\n")
         }
+        val advice = StaleAction.advice(item)
+        sb.append("\nPodpowiedź dla zalegającego ogłoszenia: ${Fmt.zl(advice.suggestedPrice)}" +
+            " (cena minimalna ${Fmt.zl(advice.minPrice)}, zysk ${Fmt.zl(advice.profitAtSuggested)}).\n")
+        if (item.priceHistory.isNotEmpty())
+            sb.append("Historia ceny: ${PriceHistory.label(item)}\n")
         sb.append("\nObniżka w aplikacji zmienia tylko Twoje notatki — " +
             "cenę na Vinted zmień ręcznie w ogłoszeniu.")
-        val labels = arrayOf("Zastosuj -10%", "Zastosuj -20%", "Zastosuj -30%", "Zamknij")
+        val labels = arrayOf("Zastosuj podpowiedź", "Zastosuj -10%", "Zastosuj -20%",
+            "Zastosuj -30%", "Zamknij")
         AlertDialog.Builder(this)
             .setTitle("Kalkulator obniżki")
             .setMessage(sb.toString())
             .setItems(labels) { _, which ->
-                if (which < 3) {
-                    val pct = listOf(10.0, 20.0, 30.0)[which]
-                    item.listPrice = Calc.afterDiscount(item.listPrice, item.totalCosts, pct).first
+                if (which < 4) {
+                    PriceHistory.record(item, item.listPrice)
+                    item.listPrice = if (which == 0) advice.suggestedPrice
+                    else Calc.afterDiscount(item.listPrice, item.totalCosts,
+                        listOf(10.0, 20.0, 30.0)[which - 1]).first
+                    PriceHistory.record(item, item.listPrice)
                     saveItems(); render()
                     toast("Nowa cena w magazynie: ${Fmt.zl(item.listPrice)}")
                 }
@@ -1713,101 +2342,349 @@ class MainActivity : Activity() {
 
     private fun itemsScreen(): View = screenScroll {
         header(this, "Rzeczy", "Twój magazyn sprzedaży na Vinted (${items.size})")
+
+        // Kontener listy odswiezany osobno (O4): pisanie w wyszukiwarce
+        // nie przebudowuje ekranu, wiec fokus i klawiatura zostaja.
+        val listContainer = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val chipsHolder = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        fun refreshList() {
+            listContainer.removeAllViews()
+            val filtered = ItemSort.sort(items.filter { item ->
+                (statusFilter == null || item.status == statusFilter) &&
+                    (searchQuery.isBlank() ||
+                        item.name.contains(searchQuery, ignoreCase = true) ||
+                        item.brand.contains(searchQuery, ignoreCase = true) ||
+                        item.source.contains(searchQuery, ignoreCase = true) ||
+                        item.storage.contains(searchQuery, ignoreCase = true))
+            }, sortMode)
+
+            if (filtered.isEmpty()) {
+                val c = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    background = rounded(surface, 26, stroke)
+                    setPadding(dp(22), dp(18), dp(22), dp(20))
+                    layoutParams = LinearLayout.LayoutParams(-1, -2)
+                        .apply { bottomMargin = dp(14) }
+                }
+                c.addView(EmptyArtView(this@MainActivity).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(120), dp(120))
+                })
+                c.addView(tv(
+                    if (items.isEmpty()) "Magazyn jest pusty"
+                    else "Brak rzeczy dla tego filtra",
+                    17f, textMain, bold = true
+                ).apply { gravity = Gravity.CENTER; setPadding(0, dp(6), 0, dp(4)) })
+                c.addView(tv(
+                    if (items.isEmpty())
+                        "Dodaj pierwszą rzecz i pilnuj jej zysku oraz terminu wysyłki."
+                    else "Zmień filtr albo wyszukiwanie.",
+                    13.5f, textMuted
+                ).apply { gravity = Gravity.CENTER; setPadding(0, 0, 0, dp(14)) })
+                if (AddButtonVisibility.showEmptyStateAdd(items.size)) {
+                    c.addView(btn("Dodaj pierwszą rzecz", iconKind = "plus") {
+                        editingItem = null; formPhotoFile = ""
+                        subScreen = "formularz"; render()
+                    })
+                }
+                listContainer.addView(c)
+                return
+            }
+
+            // O3: paginacja po 50 kart - wejscie i filtrowanie nie zaleza
+            // od rozmiaru magazynu.
+            val visible = ListPaging.page(filtered, itemsVisible)
+            listContainer.addView(tv(
+                "Pokazano ${visible.size} z ${filtered.size} rzeczy",
+                12.5f, textMuted, bold = true
+            ).apply { setPadding(dp(2), 0, 0, dp(10)) })
+            visible.forEach { item -> listContainer.addView(itemCard(item)) }
+            if (ListPaging.hasMore(filtered.size, itemsVisible)) {
+                listContainer.addView(btn(
+                    "Pokaż więcej (${filtered.size - visible.size} kolejnych)",
+                    primary = false, iconKind = "plus") {
+                    itemsVisible = ListPaging.nextVisible(itemsVisible)
+                    refreshList()
+                })
+            }
+        }
+
+        fun buildChips() {
+            chipsHolder.removeAllViews()
+            val chips = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            val chipScroll = android.widget.HorizontalScrollView(this@MainActivity).apply {
+                isHorizontalScrollBarEnabled = false
+                layoutParams = LinearLayout.LayoutParams(-1, -2)
+                    .apply { bottomMargin = dp(14) }
+            }
+            fun filterChip(label: String, value: String?) {
+                val active = statusFilter == value
+                val b = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER
+                    isClickable = true
+                    contentDescription = label
+                    background = if (active) goldGradient(18)
+                        else rounded(surface2, 18, stroke)
+                    setPadding(dp(15), dp(10), dp(15), dp(10))
+                    minimumHeight = dp(44)
+                    layoutParams = LinearLayout.LayoutParams(-2, -2)
+                        .apply { rightMargin = dp(8) }
+                    setOnClickListener {
+                        statusFilter = value
+                        itemsVisible = ListPaging.PAGE_SIZE
+                        buildChips()
+                        refreshList()
+                    }
+                }
+                b.addView(tv(label, 13.5f, if (active) inkOnGold else textMain,
+                    bold = true))
+                pressable(b)
+                chips.addView(b)
+            }
+            filterChip("Wszystkie", null)
+            for (st in Status.ALL) filterChip(st, st)
+            chipScroll.addView(chips)
+            chipsHolder.addView(chipScroll)
+        }
+
+        // O4: debounce 250 ms + odswiezanie tylko listy (bez utraty fokusu)
         val searchF = input("Szukaj po nazwie lub marce…", searchQuery)
+        var searchTask: Runnable? = null
         searchF.addTextChangedListener(object : TextWatcher {
             override fun afterTextChanged(s: Editable?) {
                 val q = s?.toString() ?: ""
-                if (q != searchQuery) {
-                    searchQuery = q
-                    render()
-                    val root = content.getChildAt(0) as? ScrollView
-                    val col = root?.getChildAt(0) as? LinearLayout
-                    (col?.getChildAt(3) as? EditText)?.let {
-                        it.requestFocus(); it.setSelection(it.text.length)
+                searchTask?.let { mainHandler.removeCallbacks(it) }
+                val task = Runnable {
+                    if (q != searchQuery) {
+                        searchQuery = q
+                        itemsVisible = ListPaging.PAGE_SIZE
+                        refreshList()
                     }
                 }
+                searchTask = task
+                mainHandler.postDelayed(task, UiPerf.SEARCH_DEBOUNCE_MS)
             }
             override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
             override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
         })
         addView(searchF)
+        addView(chipsHolder)
+        buildChips()
 
-        val chips = LinearLayout(this@MainActivity).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-        val chipScroll = android.widget.HorizontalScrollView(this@MainActivity).apply {
-            isHorizontalScrollBarEnabled = false
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) }
-        }
-        fun filterChip(label: String, value: String?) {
-            val active = statusFilter == value
-            val b = LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER
-                isClickable = true
-                contentDescription = label
-                background = if (active) goldGradient(18) else rounded(surface2, 18, stroke)
-                setPadding(dp(15), dp(10), dp(15), dp(10))
-                minimumHeight = dp(44)
-                layoutParams = LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(8) }
-                setOnClickListener { statusFilter = value; render() }
-            }
-            b.addView(tv(label, 13.5f, if (active) inkOnGold else textMain, bold = true))
-            pressable(b)
-            chips.addView(b)
-        }
-        filterChip("Wszystkie", null)
-        for (s in Status.ALL) filterChip(s, s)
-        chipScroll.addView(chips)
-        addView(chipScroll)
-
-        addView(btn("Dodaj rzecz", iconKind = "plus") {
-            editingItem = null; subScreen = "formularz"; render()
-        })
-
-        val filtered = items.filter { item ->
-            (statusFilter == null || item.status == statusFilter) &&
-                (searchQuery.isBlank() ||
-                    item.name.contains(searchQuery, ignoreCase = true) ||
-                    item.brand.contains(searchQuery, ignoreCase = true))
-        }.sortedWith(compareBy<Item> { Status.ALL.indexOf(it.status) }
-            .thenByDescending { it.addedAt })
-
-        if (filtered.isEmpty()) {
-            val c = LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER_HORIZONTAL
-                background = rounded(surface, 26, stroke)
-                setPadding(dp(22), dp(18), dp(22), dp(20))
-                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) }
-            }
-            c.addView(EmptyArtView(this@MainActivity).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(120), dp(120))
-            })
-            c.addView(tv(
-                if (items.isEmpty()) "Magazyn jest pusty"
-                else "Brak rzeczy dla tego filtra",
-                17f, textMain, bold = true
-            ).apply { gravity = Gravity.CENTER; setPadding(0, dp(6), 0, dp(4)) })
-            c.addView(tv(
-                if (items.isEmpty()) "Dodaj pierwszą rzecz przyciskiem powyżej i pilnuj jej zysku."
-                else "Zmień filtr albo wyszukiwanie.",
-                13.5f, textMuted
-            ).apply { gravity = Gravity.CENTER })
-            addView(c)
-        } else {
-            var nativeIndex = 0
-            filtered.forEachIndexed { idx, item ->
-                addView(itemCard(item))
-                // Reklama native co 4 pozycje, tylko przy dluzszej liscie
-                // i gdy reklama jest juz zaladowana (bez skakania UI).
-                if (AdsConfig.STARTIO_NATIVE_ENABLED && filtered.size >= 5 &&
-                    (idx + 1) % 4 == 0 && idx < filtered.lastIndex) {
-                    StartIoAds.nativeAd(nativeIndex)?.let { ad ->
-                        addView(nativeAdCard(ad))
-                        nativeIndex++
+        // F5: sortowanie listy (wybor zapisywany)
+        val sortSp = spinner(ItemSort.ALL, sortMode)
+        var sortInitialized = false
+        sortSp.onItemSelectedListener =
+            object : android.widget.AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(
+                    p: android.widget.AdapterView<*>?, v: View?, pos: Int, id: Long
+                ) {
+                    if (!sortInitialized) { sortInitialized = true; return }
+                    val chosen = ItemSort.ALL.getOrElse(pos) { ItemSort.DEFAULT }
+                    if (chosen != sortMode) {
+                        sortMode = chosen
+                        prefs.edit().putString("sort_mode", sortMode).apply()
+                        itemsVisible = ListPaging.PAGE_SIZE
+                        refreshList()
                     }
                 }
+                override fun onNothingSelected(p: android.widget.AdapterView<*>?) {}
+            }
+        labeled(this, "Sortowanie", sortSp)
+
+        // Pusty magazyn: tylko wielki przycisk w karcie pustego stanu.
+        // Po dodaniu pierwszej rzeczy: tylko ten gorny przycisk.
+        if (AddButtonVisibility.showRegularAdd(items.size)) {
+            addView(btn("Dodaj rzecz", iconKind = "plus") {
+                editingItem = null; subScreen = "formularz"; render()
+            })
+        }
+        addView(listContainer)
+        refreshList()
+    }
+
+
+    // ------------------------------------------------------------ szczegóły rzeczy (v1.2)
+
+    private fun itemDetailScreen(): View = screenScroll {
+        val item = detailItem?.takeIf { d -> items.any { it.id == d.id } }
+        header(this, "Szczegóły rzeczy")
+        if (item == null) {
+            addView(tv("Rzecz już nie istnieje.", 15f, textMuted))
+            addView(btn("Wróć", primary = false) { subScreen = null; render() })
+            return@screenScroll
+        }
+        if (item.photoFile.isNotBlank()) {
+            val iv = ImageView(this@MainActivity).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                contentDescription = "Zdjęcie: ${item.name}"
+                background = rounded(surface2, 18, stroke)
+                layoutParams = LinearLayout.LayoutParams(-1, dp(260)).apply {
+                    bottomMargin = dp(14)
+                }
+            }
+            addView(iv)
+            loadPhotoAsync(iv, item.photoFile, ThumbSpec.PHOTO_MAX_PX)
+        }
+        val c = card()
+        c.addView(tv(listOf(item.brand, item.name).filter { it.isNotBlank() }
+            .joinToString(" ").ifBlank { "Bez nazwy" }, 20f, textMain, bold = true))
+        fun line(label: String, value: String) {
+            if (value.isBlank()) return
+            val r = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(7), 0, 0)
+            }
+            r.addView(tv(label, 13.5f, textMuted), LinearLayout.LayoutParams(0, -2, 1f))
+            r.addView(tv(value, 14.5f, textMain, bold = true))
+            c.addView(r)
+        }
+        line("Status", item.status)
+        line("Kategoria", item.category)
+        line("Rozmiar", item.size)
+        line("Stan", item.condition)
+        line("Kolor", item.color)
+        line("Źródło zakupu", item.source)
+        line("Miejsce przechowywania", item.storage)
+        line("Cena zakupu", Fmt.zl(item.buyPrice))
+        line("Koszty własne", Fmt.zl(item.costs))
+        line("Promocja", Fmt.zl(item.promotion))
+        line("Cena wystawienia", Fmt.zl(item.listPrice))
+        if (item.sellPrice > 0) line("Cena sprzedaży", Fmt.zl(item.sellPrice))
+        line("Zysk", Fmt.zl(item.profit))
+        if (item.listedAt > 0) line("Wystawiono", Fmt.dateStr(item.listedAt) +
+            " (${item.daysListed()} dni)")
+        if (item.soldAt > 0) line("Sprzedano", Fmt.dateStr(item.soldAt))
+        if (item.notes.isNotBlank()) line("Notatki", item.notes)
+        addView(c)
+
+        if (item.priceHistory.isNotEmpty()) {
+            val hc = card()
+            hc.addView(tv("Historia ceny wystawienia", 16f, textMain, bold = true))
+            PriceHistoryPreview.label(item)?.let { history ->
+                hc.addView(tv(history, 15f, goldLight, bold = true)
+                    .apply { setPadding(0, dp(8), 0, 0) })
+            }
+            for (h in item.priceHistory) {
+                hc.addView(tv("${Fmt.dateStr(h.at)} — ${Fmt.zl(h.price)}",
+                    14f, textMuted).apply { setPadding(0, dp(6), 0, 0) })
+            }
+            addView(hc)
+        }
+        if (item.isStale14()) {
+            val advice = StaleAction.advice(item)
+            val ac = card()
+            ac.addView(tv("Zalegające ogłoszenie — co zrobić?", 16f, amber, bold = true))
+            ac.addView(tv(
+                "Wystawione ${item.daysListed()} dni. Podpowiedź: obniż do " +
+                    "${Fmt.zl(advice.suggestedPrice)} (zysk ${Fmt.zl(advice.profitAtSuggested)}; " +
+                    "cena minimalna ${Fmt.zl(advice.minPrice)}). Albo odśwież ogłoszenie: " +
+                    StaleAction.refreshChecklist.joinToString("; ") + ".",
+                13.5f, textMuted).apply { setPadding(0, dp(8), 0, 0) })
+            addView(ac)
+        }
+        if (item.listingUrl.isNotBlank()) {
+            addView(btn("Otwórz link do ogłoszenia", primary = false, iconKind = "share") {
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(item.listingUrl)))
+                } catch (e: Exception) { toast("Nie udało się otworzyć linku") }
+            })
+        }
+        addView(btn("Edytuj rzecz", iconKind = "pen") {
+            editingItem = item; formPhotoFile = item.photoFile
+            subScreen = "formularz"; render()
+        })
+        addView(btn("Wróć", primary = false) { subScreen = null; detailItem = null; render() })
+    }
+
+    // ------------------------------------------------------------ zdjęcia rzeczy (v1.2)
+
+    private val reqPickPhoto = 104
+    private val reqCameraPhoto = 105
+    private val reqImportCsv = 106
+
+    private fun photosDir(): java.io.File =
+        java.io.File(filesDir, "photos").apply { mkdirs() }
+
+    /** Galeria przez photo picker (Android 13+) albo dokument - bez uprawnienia do galerii. */
+    private fun pickPhoto() {
+        try {
+            val intent = if (Build.VERSION.SDK_INT >= 33) {
+                Intent(MediaStore.ACTION_PICK_IMAGES).apply { type = "image/*" }
+            } else {
+                Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "image/*"
+                }
+            }
+            startActivityForResult(intent, reqPickPhoto)
+        } catch (e: Exception) {
+            toast("Nie udało się otworzyć galerii")
+        }
+    }
+
+    /** Aparat: zdjecie trafia do pliku aplikacji przez FileProvider. */
+    private fun takePhoto() {
+        try {
+            val file = java.io.File(photosDir(), "tmp_${System.currentTimeMillis()}.jpg")
+            pendingCameraFile = file
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+                putExtra(MediaStore.EXTRA_OUTPUT, uri)
+                addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivityForResult(intent, reqCameraPhoto)
+        } catch (e: Exception) {
+            toast("Nie udało się otworzyć aparatu")
+        }
+    }
+
+    /** Kompresuje zdjecie (maks. 1024 px, JPEG) + miniatura 320 px (O2).
+     *  Zwraca nazwe pliku. */
+    private fun savePhotoCompressed(source: Bitmap): String? = try {
+        val maxDim = ThumbSpec.PHOTO_MAX_PX
+        val scale = minOf(1f, maxDim.toFloat() / maxOf(source.width, source.height))
+        val bmp = if (scale < 1f) Bitmap.createScaledBitmap(
+            source, (source.width * scale).toInt().coerceAtLeast(1),
+            (source.height * scale).toInt().coerceAtLeast(1), true) else source
+        val name = "item_${System.currentTimeMillis()}.jpg"
+        java.io.FileOutputStream(java.io.File(photosDir(), name)).use { out ->
+            bmp.compress(Bitmap.CompressFormat.JPEG, 80, out)
+        }
+        // miniatura do listy rzeczy
+        val thumbScale = minOf(1f, ThumbSpec.THUMB_MAX_PX.toFloat() /
+            maxOf(bmp.width, bmp.height))
+        val thumb = if (thumbScale < 1f) Bitmap.createScaledBitmap(
+            bmp, (bmp.width * thumbScale).toInt().coerceAtLeast(1),
+            (bmp.height * thumbScale).toInt().coerceAtLeast(1), true) else bmp
+        java.io.FileOutputStream(
+            java.io.File(photosDir(), ThumbSpec.thumbFileName(name))).use { out ->
+            thumb.compress(Bitmap.CompressFormat.JPEG, 70, out)
+        }
+        name
+    } catch (e: Exception) { null }
+
+    private fun setFormPhoto(fileName: String) {
+        // usun poprzednie zdjecie robocze, jesli nie nalezy do edytowanej rzeczy
+        if (formPhotoFile.isNotBlank() && formPhotoFile != fileName &&
+            formPhotoFile != editingItem?.photoFile) {
+            deletePhotoFiles(formPhotoFile)
+        }
+        formPhotoFile = fileName
+        photoPreview?.let { iv ->
+            if (fileName.isBlank()) iv.visibility = View.GONE
+            else {
+                iv.visibility = View.VISIBLE
+                loadPhotoAsync(iv, fileName, ThumbSpec.PHOTO_MAX_PX)
             }
         }
     }
@@ -1818,7 +2695,7 @@ class MainActivity : Activity() {
         header(this, if (existing != null) "Edytuj rzecz" else "Nowa rzecz")
 
         val nameF = input("np. Kurtka jeansowa", draft.name)
-        val brandF = input("np. Reserved", draft.brand)
+        val brandF = autoInput("np. Reserved", draft.brand, AutoComplete.brands(items))
         val catSp = spinner(Categories.ALL, draft.category)
         val sizeF = input("np. M / 42", draft.size)
         val condSp = spinner(Conditions.ALL, draft.condition)
@@ -1831,6 +2708,11 @@ class MainActivity : Activity() {
         val statusSp = spinner(Status.ALL, draft.status)
         val parcelSp = spinner(ParcelSizes.ALL, draft.parcelSize)
         val notesF = input("Notatki…", draft.notes, multiline = true)
+        val sourceF = autoInput("np. lumpeks, wyprzedaż, własna szafa", draft.source,
+            AutoComplete.sources(items))
+        val storageF = autoInput("np. pudełko 2, półka w szafie", draft.storage,
+            AutoComplete.storages(items))
+        val urlF = input("link do ogłoszenia (tylko zapisywany)", draft.listingUrl)
 
         val basic = card()
         basic.addView(tv("Rzecz", 17f, textMain, bold = true).apply { setPadding(0, 0, 0, dp(4)) })
@@ -1857,10 +2739,42 @@ class MainActivity : Activity() {
         ))
         addView(money)
 
+        val photoCard = card()
+        photoCard.addView(tv("Zdjęcie rzeczy", 17f, textMain, bold = true)
+            .apply { setPadding(0, 0, 0, dp(8)) })
+        val preview = ImageView(this@MainActivity).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            contentDescription = "Podgląd zdjęcia rzeczy"
+            layoutParams = LinearLayout.LayoutParams(-1, dp(200)).apply {
+                bottomMargin = dp(10)
+            }
+            val initialPhoto = formPhotoFile.ifBlank { draft.photoFile }
+            if (initialPhoto.isBlank()) visibility = View.GONE
+        }
+        photoPreview = preview
+        val initialPhoto = formPhotoFile.ifBlank { draft.photoFile }
+        if (initialPhoto.isNotBlank()) {
+            loadPhotoAsync(preview, initialPhoto, ThumbSpec.PHOTO_MAX_PX)
+        }
+        photoCard.addView(preview)
+        photoCard.addView(row(
+            smallBtn("Aparat", "camera") { takePhoto() },
+            smallBtn("Galeria", "image") { pickPhoto() }
+        ).apply { (layoutParams as LinearLayout.LayoutParams).bottomMargin = dp(10) })
+        photoCard.addView(smallBtn("Usuń zdjęcie", "trash") { setFormPhoto("") })
+        photoCard.addView(tv(
+            "Zdjęcie zostaje tylko na telefonie (skompresowane). Do kopii zapasowej " +
+                "dołączysz je opcjonalnie przy eksporcie.",
+            12f, textMuted).apply { setPadding(0, dp(10), 0, 0) })
+        addView(photoCard)
+
         val rest = card()
         rest.addView(tv("Status i paczka", 17f, textMain, bold = true).apply { setPadding(0, 0, 0, dp(4)) })
         labeled(rest, "Status", statusSp)
         labeled(rest, "Rozmiar paczki", parcelSp)
+        labeled(rest, "Źródło zakupu", sourceF)
+        labeled(rest, "Miejsce przechowywania", storageF)
+        labeled(rest, "Link do ogłoszenia", urlF)
         labeled(rest, "Notatki", notesF)
         addView(rest)
 
@@ -1883,6 +2797,20 @@ class MainActivity : Activity() {
             item.sellPrice = Fmt.parse(sellF.text.toString())
             item.parcelSize = parcelSp.selectedItem.toString()
             item.notes = notesF.text.toString().trim()
+            item.source = sourceF.text.toString().trim()
+            item.storage = storageF.text.toString().trim()
+            item.listingUrl = urlF.text.toString().trim()
+            if (existing != null && kotlin.math.abs(existing.listPrice - item.listPrice) > 0.005) {
+                PriceHistory.record(item, existing.listPrice)
+            }
+            if (item.listPrice > 0) PriceHistory.record(item, item.listPrice)
+            // zdjecie: usun stare, jesli zastapione/usuwane
+            if (item.photoFile.isNotBlank() && item.photoFile != formPhotoFile) {
+                deletePhotoFiles(item.photoFile)
+            }
+            item.photoFile = formPhotoFile
+            formPhotoFile = ""
+            photoPreview = null
             val newStatus = statusSp.selectedItem.toString()
             item.status = newStatus
             when (newStatus) {
@@ -1900,9 +2828,13 @@ class MainActivity : Activity() {
             tab = 2
             render()
             toast("Zapisano")
-            maybeInterstitialAfterAction()
-        })
+            })
         addView(btn("Anuluj", primary = false) {
+            if (formPhotoFile.isNotBlank() && formPhotoFile != editingItem?.photoFile) {
+                deletePhotoFiles(formPhotoFile)
+            }
+            formPhotoFile = ""
+            photoPreview = null
             editingItem = null; subScreen = null; render()
         })
     }
@@ -1960,7 +2892,7 @@ class MainActivity : Activity() {
             "Wypełnij pola — dostaniesz tytuł i opis gotowe do wklejenia na Vinted. " +
                 "To szablony, nie AI. Wady opisuj uczciwie.")
 
-        val brandF = input("np. Zara")
+        val brandF = autoInput("np. Zara", "", AutoComplete.brands(items))
         val nameF = input("np. Sukienka midi w kwiaty")
         val catSp = spinner(Categories.ALL, "Ubrania damskie")
         val sizeF = input("np. M")
@@ -1971,6 +2903,23 @@ class MainActivity : Activity() {
         val flawsF = input("np. mała plamka przy dole (zdjęcie nr 4)", multiline = true)
         val reasonF = input("np. za mała, kupiona na wyprzedaży")
         val parcelSp = spinner(ParcelSizes.ALL, "Mała")
+        // Generator v2 (rozbudowane): ton, stala stopka, wymiary per kategoria
+        val toneSp = spinner(ListingGenV2.TONES,
+            prefs.getString("gen_tone", ListingGenV2.TONE_SALES)
+                ?: ListingGenV2.TONE_SALES)
+        val footerF = input("np. Wysyłam w 24 h, paczka starannie zapakowana.",
+            prefs.getString("gen_footer", "") ?: "", multiline = true)
+        val hintsHolder = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        fun refreshHints() {
+            hintsHolder.removeAllViews()
+            val hints = ListingGenV2.dimensionHints(catSp.selectedItem.toString())
+            hintsHolder.addView(tv(
+                "Wymiary do zmierzenia (${catSp.selectedItem}): " +
+                    hints.joinToString(", ") + ". Wpisz je w polu Wymiary powyżej.",
+                13f, textMuted).apply { setPadding(dp(2), dp(4), 0, dp(10)) })
+        }
 
         val resultCard = card(28)
         resultCard.visibility = View.GONE
@@ -1991,6 +2940,35 @@ class MainActivity : Activity() {
         labeled(form, "Powód sprzedaży", reasonF)
         labeled(form, "Rozmiar paczki", parcelSp)
         addView(form)
+
+        sectionTitle(this, "Rozbudowane dane")
+        if (isUnlocked()) {
+            unlockStatusCard()?.let { addView(it) }
+            val v2form = card()
+            v2form.addView(tv("Generator v2", 17f, textMain, bold = true)
+                .apply { setPadding(0, 0, 0, dp(4)) })
+            labeled(v2form, "Ton opisu v2", toneSp)
+            labeled(v2form, "Stała stopka sprzedawcy (zapisywana)", footerF)
+            v2form.addView(hintsHolder)
+            addView(v2form)
+            refreshHints()
+            catSp.onItemSelectedListener =
+                object : android.widget.AdapterView.OnItemSelectedListener {
+                    override fun onItemSelected(
+                        p: android.widget.AdapterView<*>?, v: View?, pos: Int, id: Long
+                    ) = refreshHints()
+                    override fun onNothingSelected(
+                        p: android.widget.AdapterView<*>?) {}
+                }
+        } else {
+            addView(unlockCard(
+                "Generator v2",
+                "Ton opisu (krótki / sprzedażowy / rzeczowy), słowa kluczowe " +
+                    "per kategoria, podpowiedzi wymiarów do zmierzenia i stała " +
+                    "stopka sprzedawcy.\n\n" +
+                    "Podstawowy generator (tytuł + pełny opis) działa zawsze za darmo."
+            ))
+        }
 
         addView(btn("Generuj ogłoszenie", iconKind = "spark") {
             if (nameF.text.toString().isBlank() && brandF.text.toString().isBlank()) {
@@ -2053,10 +3031,42 @@ class MainActivity : Activity() {
                     LinearLayout.LayoutParams(0, -2, 1f))
                 resultCard.addView(btnRow)
             }
+            if (isUnlocked()) {
+                val tone = toneSp.selectedItem.toString()
+                prefs.edit()
+                    .putString("gen_tone", tone)
+                    .putString("gen_footer", footerF.text.toString())
+                    .apply()
+                val descV2 = ListingGenV2.description(
+                    inp, tone, footerF.text.toString())
+                val labelRow = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(14), 0, dp(6))
+                }
+                labelRow.addView(tv("Opis v2 (ton: $tone)", 15f, goldLight, bold = true),
+                    LinearLayout.LayoutParams(0, -2, 1f))
+                labelRow.addView(chip("${descV2.length} znaków", textMuted))
+                resultCard.addView(labelRow)
+                resultCard.addView(tv(descV2, 14f, textMain).apply {
+                    background = rounded(surface2, 18, stroke)
+                    setPadding(dp(14), dp(12), dp(14), dp(12))
+                })
+                val btnRow = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(0, dp(10), 0, 0)
+                }
+                btnRow.addView(smallBtn("Kopiuj opis v2", "copy") {
+                    copyText("Opis v2", descV2)
+                }, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(10) })
+                btnRow.addView(smallBtn("Udostępnij", "share") { shareText(descV2) },
+                    LinearLayout.LayoutParams(0, -2, 1f))
+                resultCard.addView(btnRow)
+            }
             if (!isUnlocked()) {
                 resultCard.addView(tv(
-                    "Generator premium (dodatkowe tytuły i opis krótki) jest częścią " +
-                        "rozbudowanych danych.",
+                    "Generator premium (dodatkowe tytuły, opis krótki i generator v2) " +
+                        "jest częścią rozbudowanych danych.",
                     13f, textMuted
                 ).apply { setPadding(0, dp(14), 0, dp(8)) })
                 resultCard.addView(btn("Obejrzyj reklamę i odblokuj na 24 godziny", iconKind = "spark") { requestUnlock() })
@@ -2107,6 +3117,7 @@ class MainActivity : Activity() {
 
     private fun moreScreen(): View = screenScroll {
         header(this, "Więcej")
+        updateBanner()?.let { addView(it) }
         unlockStatusCard()?.let { addView(it) }
         addView(menuRow("percent", "Ocena oferty",
             "Czy znalezioną ofertę opłaca się kupić i odsprzedać?", green) {
@@ -2116,6 +3127,12 @@ class MainActivity : Activity() {
             "Wykresy, najlepszy flip i licznik roczny (rozbudowane dane)") {
             subScreen = "statystyki"; render()
         })
+        addView(menuRow("flame", "Plan akcji dla zalegających",
+            "Obniż / odśwież / zestaw / Podbicie (rozbudowane dane)", amber) {
+            subScreen = "plan_zalegajacych"; render()
+        })
+        // F1: mini-status DAC7 za darmo takze w Wieciej
+        addView(miniDacCard())
         addView(menuRow("chat", "Szablony odpowiedzi",
             "Gotowe odpowiedzi do kupujących, kopiuj i wklej", blue) {
             subScreen = "szablony"; render()
@@ -2161,18 +3178,22 @@ class MainActivity : Activity() {
         addView(remCard)
 
         sectionTitle(this, "Twoje dane")
+        // Kopia zapasowa i import sa darmowe: bezpieczenstwo danych
+        // nie jest za paywallem reklamowym.
+        addView(menuRow("download", "Kopia zapasowa (eksport JSON) — za darmo",
+            "Plik z wszystkimi rzeczami, opcjonalnie ze zdjęciami", blue) { exportBackup() })
+        addView(menuRow("box", "Przywróć kopię zapasową (import JSON)",
+            "Wczytaj wcześniej zapisany plik (też ze starszej wersji)", violet) { importBackup() })
+        addView(menuRow("download", "Importuj rzeczy z CSV (arkusz)",
+            "Excel / Google Sheets: podgląd i mapowanie kolumn", green) { importCsv() })
         if (isUnlocked()) {
             addView(menuRow("download", "Eksportuj rzeczy do CSV",
                 "Arkusz z magazynem i zyskami", green) { exportCsv() })
-            addView(menuRow("download", "Kopia zapasowa (eksport JSON)",
-                "Plik z wszystkimi rzeczami", blue) { exportBackup() })
-            addView(menuRow("box", "Przywróć kopię zapasową (import JSON)",
-                "Wczytaj wcześniej zapisany plik", violet) { importBackup() })
         } else {
             addView(unlockCard(
-                "Eksport CSV i kopia zapasowa",
-                "Rozbudowane dane: eksport magazynu do CSV oraz kopia zapasowa JSON " +
-                    "(eksport i import). Twoje rzeczy w aplikacji działają zawsze za darmo."
+                "Eksport CSV",
+                "Rozbudowane dane: eksport magazynu do arkusza CSV. " +
+                    "Kopia zapasowa JSON i import zawsze działają za darmo."
             ))
         }
         addView(menuRow("trash", "Usuń wszystkie moje dane",
@@ -2202,6 +3223,23 @@ class MainActivity : Activity() {
             })
         }
 
+        sectionTitle(this, "Wsparcie")
+        val supportCard = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = gradientDrawable(
+                intArrayOf(Color.parseColor("#241B04"), surface), 26, goldDeep)
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) }
+        }
+        supportCard.addView(tv(SupportAd.TITLE, 16f, goldLight, bold = true))
+        supportCard.addView(tv(SupportAd.DESCRIPTION, 14f, textMuted).apply {
+            setPadding(0, dp(6), 0, dp(14))
+        })
+        supportCard.addView(btn("Obejrzyj reklamę i wesprzyj twórcę", iconKind = "star") {
+            requestSupport()
+        })
+        addView(supportCard)
+
         sectionTitle(this, "Informacje")
         addView(menuRow("shield", "Prywatność i informacje",
             "Jak działa aplikacja i co dzieje się z danymi", green) {
@@ -2220,16 +3258,18 @@ class MainActivity : Activity() {
             setPadding(dp(18), dp(16), dp(18), dp(16))
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) }
         }
-        c.addView(tv("ZyskFlip 1.1.1", 16f, goldLight, bold = true))
+        c.addView(tv("ZyskFlip 1.4", 16f, goldLight, bold = true))
         c.addView(tv(
-            "Klasyczne dane zawsze za darmo i bez limitu. Rozbudowane dane odblokowujesz " +
-                "jedną reklamą z nagrodą na 24 godziny. Aplikacja pokazuje też dyskretne " +
-                "reklamy Start.io (banner, reklamy w liście rzeczy i rzadko pełnoekranową " +
-                "po zakończonej akcji).",
+            "Klasyczne dane zawsze za darmo i bez limitu (w tym kopia zapasowa). " +
+                "Rozbudowane dane odblokowujesz jedną reklamą z nagrodą na 24 godziny; " +
+                "gdy reklama jest niedostępna, aplikacja zaproponuje awaryjne darmowe " +
+                "odblokowanie. Jedyna reklama w aplikacji to pełnoekranowa " +
+                "reklama z nagrodą, pokazywana tylko po Twoim tapnięciu " +
+                "(odblokowanie albo dobrowolne wsparcie twórcy w tej zakładce) — " +
+                "bez bannerów i wyskakujących reklam.",
             14f, textMuted
         ).apply { setPadding(0, dp(6), 0, 0) })
         addView(c)
-        addView(bannerSlot())
     }
 
     private fun privacyScreen(): View = screenScroll {
@@ -2243,10 +3283,13 @@ class MainActivity : Activity() {
                 "wpisujesz ręcznie, a generator daje tekst do wklejenia. Dzięki temu Twoje konto " +
                 "nie jest narażone na blokadę za automatyzację.",
             "Twoje dane" to
-                "Twoje rzeczy i ustawienia zostają lokalnie na telefonie — aplikacja nie ma " +
-                "konta i nie wysyła ich na żaden serwer. Przypomnienia o wysyłce działają " +
-                "lokalnie na urządzeniu. Rozbudowane dane odblokowujesz " +
-                "reklamą z nagrodą Google AdMob, pokazywaną tylko po Twoim tapnięciu. " +
+                "Twoje rzeczy, zdjęcia rzeczy i ustawienia zostają lokalnie na telefonie — " +
+                "aplikacja nie ma konta i nie wysyła ich na żaden serwer. Link do ogłoszenia " +
+                "jest tylko zapisywany, aplikacja nie pobiera jego treści. Przypomnienia " +
+                "o wysyłce i widżet działają lokalnie. Raz dziennie aplikacja może sprawdzić " +
+                "plik wersji na GitHub Pages, czy jest aktualizacja (bez Twoich danych). " +
+                "Rozbudowane dane odblokowujesz reklamą z nagrodą (Start.io / Google AdMob), " +
+                "pokazywaną tylko po Twoim tapnięciu. " +
                 "Google może przetwarzać identyfikator reklamowy urządzenia i dane " +
                 "o wyświetleniu reklamy; przed pierwszą reklamą zobaczysz formularz zgody " +
                 "RODO (UMP), a zgodę zmienisz w Więcej → Ustawienia prywatności reklam. " +
@@ -2279,12 +3322,13 @@ class MainActivity : Activity() {
         if (!isUnlocked()) {
             addView(unlockCard(
                 "Statystyki szczegółowe",
-                "Wykres zysku wg miesięcy, zysk wg kategorii, średni czas sprzedaży, " +
-                    "średni zysk na rzecz, najlepszy i najsłabszy flip oraz licznik roczny " +
-                    "sprzedaży (DAC7).\n\n" +
+                "Wykres zysku wg miesięcy, zysk wg kategorii i źródła zakupu " +
+                    "(ranking), cele i prognoza miesiąca, plan akcji dla zalegających, " +
+                    "średni czas sprzedaży, najlepszy i najsłabszy flip oraz szczegóły " +
+                    "licznika rocznego DAC7.\n\n" +
                     "Przykład (dane przykładowe): grudzień +412,50 zł, najlepszy flip +86,00 zł.\n\n" +
-                    "Podstawowe liczby (zysk w tym miesiącu, wystawione, do wysyłki) " +
-                    "zawsze widzisz za darmo na Pulpicie."
+                    "Podstawowe liczby i mini-status DAC7 (liczba i suma sprzedaży " +
+                    "w roku) zawsze widzisz za darmo na Pulpicie."
             ))
             addView(btn("Wróć", primary = false) { subScreen = null; render() })
             return@screenScroll
@@ -2342,6 +3386,104 @@ class MainActivity : Activity() {
             }
             addView(c)
         }
+        // Rozbudowane: ranking zrodel zakupu (bez statystyk wg marki)
+        val sourceRanking = SourceStats.ranking(items)
+        if (sourceRanking.isNotEmpty()) {
+            sectionTitle(this, "Zysk wg źródła zakupu (ranking)")
+            val c = card()
+            val maxSrc = max(1.0, sourceRanking.maxOf { abs(it.profit) })
+            sourceRanking.forEachIndexed { idx, src ->
+                val r = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(6), 0, 0)
+                }
+                r.addView(tv("${idx + 1}. ${src.source}", 14.5f, textMain, bold = true),
+                    LinearLayout.LayoutParams(0, -2, 1f))
+                r.addView(tv(Fmt.zl(src.profit), 15f, profitColor(src.profit),
+                    bold = true))
+                c.addView(r)
+                c.addView(tv(
+                    "Sprzedane: ${src.soldCount} • niesprzedane: ${src.unsoldCount} • " +
+                        "śr. zysk ${Fmt.zl(src.avgProfit)}" +
+                        (src.avgDaysToSell?.let {
+                            " • śr. czas sprzedaży ${Fmt.pct(it).removeSuffix("%")} dni"
+                        } ?: "") +
+                        (src.sellThroughPct?.let {
+                            " • sprzedano ${Fmt.pct(it)} rzeczy"
+                        } ?: ""),
+                    12.5f, textMuted).apply { setPadding(0, dp(3), 0, 0) })
+                c.addView(progressBar((abs(src.profit) / maxSrc).toFloat(),
+                    if (src.profit >= 0) gold else red).apply {
+                    (layoutParams as LinearLayout.LayoutParams).bottomMargin = dp(6)
+                })
+            }
+            c.addView(tv(
+                "Ranking liczy tylko rzeczy zapisane w aplikacji. Źródło wpisujesz " +
+                    "przy rzeczy (np. lumpeks, wyprzedaż, własna szafa).",
+                12f, textMuted).apply { setPadding(0, dp(8), 0, 0) })
+            addView(c)
+        }
+        // Rozbudowane: cele sprzedazowe + prognoza miesiaca (szacunek)
+        sectionTitle(this, "Cele i prognoza miesiąca")
+        val goalCard = card()
+        val forecast = Forecast.monthProfit(items)
+        val basicNow = BasicStatsCalc.compute(items)
+        val goalProfitF = input("np. 500",
+            prefs.getString("goal_profit", "") ?: "", numeric = true)
+        val goalSalesF = input("np. 20",
+            prefs.getString("goal_sales", "") ?: "", numeric = true)
+        goalCard.addView(row(
+            labeledField("Cel zysku / miesiąc (zł)", goalProfitF),
+            labeledField("Cel sprzedaży / miesiąc", goalSalesF)
+        ))
+        goalCard.addView(smallBtn("Zapisz cele", "check") {
+            prefs.edit()
+                .putString("goal_profit", goalProfitF.text.toString())
+                .putString("goal_sales", goalSalesF.text.toString())
+                .apply()
+            render(); toast("Zapisano cele")
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(-1, -2)
+                .apply { bottomMargin = dp(10) }
+        })
+        val goalProfit = Fmt.parse(prefs.getString("goal_profit", "") ?: "")
+        val goalSales = Fmt.parse(prefs.getString("goal_sales", "") ?: "")
+        if (goalProfit > 0) {
+            val prog = Goals.progress(forecast.realized, goalProfit)
+            goalCard.addView(tv(
+                "Zysk: ${Fmt.zl(forecast.realized)} z ${Fmt.zl(goalProfit)}" +
+                    if (prog.reached) " — cel osiągnięty!"
+                    else " — brakuje ${Fmt.zl(prog.remaining)}",
+                14.5f, goldLight, bold = true))
+            goalCard.addView(progressBar(prog.fraction,
+                if (prog.reached) green else gold))
+        }
+        if (goalSales > 0) {
+            val prog = Goals.progress(basicNow.soldThisMonth.toDouble(), goalSales)
+            goalCard.addView(tv(
+                "Sprzedaże: ${basicNow.soldThisMonth} z ${goalSales.toInt()}" +
+                    if (prog.reached) " — cel osiągnięty!"
+                    else " — brakuje ${prog.remaining.toInt()}",
+                14.5f, goldLight, bold = true).apply { setPadding(0, dp(10), 0, 0) })
+            goalCard.addView(progressBar(prog.fraction,
+                if (prog.reached) green else gold))
+        }
+        goalCard.addView(tv(
+            "Prognoza zysku miesiąca (szacunkowo): przy obecnym tempie " +
+                "(${Fmt.zl(forecast.pacePerDay)}/dzień, dzień " +
+                "${forecast.dayOfMonth}/${forecast.daysInMonth}) domkniesz miesiąc " +
+                "na ok. ${Fmt.zl(forecast.projected)}. Przewidywany zysk " +
+                "z wystawionych rzeczy: ${Fmt.zl(forecast.listedExpected)}. " +
+                "To szacunek na podstawie Twoich danych, nie gwarancja zarobku.",
+            13.5f, textMuted).apply { setPadding(0, dp(12), 0, 0) })
+        addView(goalCard)
+        if (StalePlan.plan(items).isNotEmpty()) {
+            addView(btn("Plan akcji dla zalegających (${StalePlan.plan(items).size})",
+                primary = false, iconKind = "flame") {
+                subScreen = "plan_zalegajacych"; render()
+            })
+        }
         if (stats.best != null) {
             val c = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
@@ -2369,21 +3511,151 @@ class MainActivity : Activity() {
             }
             addView(c)
         }
+        val eurRate = prefs.getString("eur_rate", "")?.let { Fmt.parse(it) }
+            ?.takeIf { it > 0 } ?: Dac7.DEFAULT_EUR_RATE
+        val dacStatus = Dac7.status(items, eurRate)
         val dac = card()
-        dac.addView(tv("Sprzedaż w tym roku", 16f, textMain, bold = true))
+        dac.addView(tv("Licznik roczny DAC7", 16f, textMain, bold = true))
         dac.addView(tv(
-            "${stats.yearSalesCount} transakcji • suma ${Fmt.zl(stats.yearSalesSum)}",
+            "${dacStatus.yearCount} sprzedaży • suma ${Fmt.zl(dacStatus.yearSumZl)}",
             21f, goldLight, bold = true
         ).apply { setPadding(0, dp(8), 0, dp(8)) })
-        dac.addView(progressBar((stats.yearSalesCount / 30f).coerceAtMost(1f), gold))
+        dac.addView(tv("Próg 1: co najmniej 30 sprzedaży w roku " +
+            "(${dacStatus.yearCount}/30)", 13.5f,
+            if (dacStatus.countReached) red else textMuted, bold = dacStatus.countReached))
+        dac.addView(progressBar(dacStatus.countFraction,
+            if (dacStatus.countReached) red else gold))
+        dac.addView(tv("Próg 2: ponad 2000 EUR przychodu w roku " +
+            "(ok. ${Fmt.zl(dacStatus.sumThresholdZl)} przy kursie " +
+            "${numStr(dacStatus.eurRate)} zł/EUR)", 13.5f,
+            if (dacStatus.sumReached) red else textMuted, bold = dacStatus.sumReached)
+            .apply { setPadding(0, dp(8), 0, 0) })
+        dac.addView(progressBar(dacStatus.sumFraction,
+            if (dacStatus.sumReached) red else gold))
+        if (dacStatus.anyReached) dac.addView(tv(
+            "Jeden z progów DAC7 jest osiągnięty według rzeczy zapisanych w aplikacji. " +
+                "Platforma może zaraportować Twoją sprzedaż do urzędu skarbowego. " +
+                "Sam raport nie oznacza automatycznie podatku.",
+            13.5f, red, bold = true).apply { setPadding(0, dp(10), 0, 0) })
+        val rateF = input("kurs EUR (zł), np. 4,30", numStr(eurRate), numeric = true)
+        labeled(dac, "Kurs EUR do przeliczenia progu (edytowalny)", rateF)
+        dac.addView(smallBtn("Zapisz kurs EUR", "check") {
+            val v = Fmt.parse(rateF.text.toString())
+            if (v > 0) {
+                prefs.edit().putString("eur_rate", numStr(v)).apply()
+                render(); toast("Zapisano kurs EUR")
+            } else toast("Podaj poprawny kurs")
+        })
         dac.addView(tv(
             "Informacyjnie: w ramach przepisów DAC7 platformy takie jak Vinted raportują " +
                 "sprzedających, którzy w roku kalendarzowym dokonają co najmniej 30 sprzedaży " +
-                "lub przekroczą 2000 EUR przychodu. Sam raport nie oznacza automatycznie podatku — " +
-                "to nie jest porada podatkowa. Licznik liczy tylko rzeczy zapisane w tej aplikacji.",
+                "lub przekroczą 2000 EUR przychodu. Licznik liczy tylko rzeczy zapisane " +
+                "w tej aplikacji — jeśli sprzedajesz też poza nią, rzeczywiste liczby mogą " +
+                "być wyższe.\n\n" +
+                "Działalność nierejestrowana (wyłącznie informacyjnie): w 2026 r. limit " +
+                "przychodu należnego to ${Fmt.zl(Dac7.UNREGISTERED_QUARTER_LIMIT_2026)} " +
+                "na kwartał; suma Twojej sprzedaży w tym kwartale wg aplikacji: " +
+                "${Fmt.zl(dacStatus.quarterSumZl)}. Przekroczenie limitu i zasady " +
+                "działalności nierejestrowanej mają dodatkowe warunki.\n\n" +
+                "To nie jest porada podatkowa ani prawna i nie zastępuje konsultacji " +
+                "z księgowym lub doradcą podatkowym. Aplikacja nie liczy podatku za Ciebie.",
             13f, textMuted
-        ).apply { setPadding(0, dp(10), 0, 0) })
+        ).apply { setPadding(0, dp(12), 0, 0) })
         addView(dac)
+        addView(btn("Wróć", primary = false) { subScreen = null; render() })
+    }
+
+    // ------------------------------------------------------------ plan akcji (rozbudowane)
+
+    private fun stalePlanScreen(): View = screenScroll {
+        header(this, "Plan akcji dla zalegających",
+            "Ogłoszenia wystawione ponad 14 dni. Akcje wykonujesz ręcznie na Vinted — " +
+                "aplikacja niczego nie zmienia automatycznie.")
+        if (!isUnlocked()) {
+            addView(unlockCard(
+                "Plan akcji dla zalegających",
+                "Zbiorczy plan: obniż do konkretnej ceny (z szacowanym zyskiem), " +
+                    "odśwież ogłoszenie, połącz w zestaw, rozważ Podbicie.\n\n" +
+                    "Podstawowe ostrzeżenie o zalegających na Pulpicie działa " +
+                    "zawsze za darmo."
+            ))
+            addView(btn("Wróć", primary = false) { subScreen = null; render() })
+            return@screenScroll
+        }
+        unlockStatusCard()?.let { addView(it) }
+        val stalePlan = StalePlan.plan(items)
+        if (stalePlan.isEmpty()) {
+            val c = card()
+            c.addView(tv("Brak zalegających ogłoszeń", 17f, green, bold = true))
+            c.addView(tv(
+                "Żadna wystawiona rzecz nie zalega ponad 14 dni. Tak trzymać!",
+                14f, textMuted).apply { setPadding(0, dp(8), 0, 0) })
+            addView(c)
+        }
+        for (entry in stalePlan) {
+            val item = entry.item
+            val c = card()
+            val head = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            head.addView(tv(
+                listOf(item.brand, item.name).filter { it.isNotBlank() }
+                    .joinToString(" ").ifBlank { "Bez nazwy" },
+                16.5f, textMain, bold = true), LinearLayout.LayoutParams(0, -2, 1f))
+            head.addView(chip("${entry.days} dni",
+                if (entry.days > 30) red else amber))
+            c.addView(head)
+            c.addView(tv(
+                "Cena ${Fmt.zl(item.listPrice)} • koszty ${Fmt.zl(item.totalCosts)} • " +
+                    "zysk teraz ${Fmt.zl(item.profit)}",
+                13f, textMuted).apply { setPadding(0, dp(8), 0, dp(4)) })
+            for (action in entry.actions) {
+                c.addView(tv("• $action", 14f, textMain)
+                    .apply { setPadding(0, dp(5), 0, 0) })
+            }
+            val btnRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(14), 0, 0)
+            }
+            if (entry.advice.discountPct > 0.5) {
+                btnRow.addView(smallBtn(
+                    "Obniż do ${Fmt.zl(entry.advice.suggestedPrice)}", "percent") {
+                    PriceHistory.record(item, item.listPrice)
+                    item.listPrice = entry.advice.suggestedPrice
+                    PriceHistory.record(item, item.listPrice)
+                    saveItems(); render()
+                    toast("Nowa cena w magazynie — zmień ją też w ogłoszeniu na Vinted")
+                }, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(10) })
+            }
+            btnRow.addView(smallBtn("Odśwież: checklista", "check") {
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Odśwież ogłoszenie")
+                    .setMessage(StaleAction.refreshChecklist
+                        .joinToString("\n") { "• $it" } +
+                        "\n\nZmiany wprowadź ręcznie w ogłoszeniu na Vinted.")
+                    .setPositiveButton("OK", null)
+                    .show()
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            c.addView(btnRow)
+            val others = stalePlan.map { it.item }.filter { it.id != item.id }
+            if (others.isNotEmpty()) {
+                c.addView(smallBtn("Pomysł na zestaw: kopiuj tekst", "copy") {
+                    val names = (listOf(item) + others.take(2)).joinToString(", ") {
+                        listOf(it.brand, it.name).filter { n -> n.isNotBlank() }
+                            .joinToString(" ")
+                    }
+                    copyText("Zestaw",
+                        "Zestaw: $names. Przy zakupie zestawu z mojej szafy " +
+                            "chętnie zrobię rabat — dodaj rzeczy do zestawu " +
+                            "na Vinted, a rabat naliczy się przy zamówieniu.")
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(-1, -2)
+                        .apply { topMargin = dp(10) }
+                })
+            }
+            addView(c)
+        }
         addView(btn("Wróć", primary = false) { subScreen = null; render() })
     }
 
@@ -2509,7 +3781,14 @@ class MainActivity : Activity() {
     /** Planuje lokalne przypomnienia dla rzeczy "Sprzedane - do wysylki".
      *  Bez serwera i bez uprawnienia do restartu telefonu: plan odswieza
      *  sie przy kazdym otwarciu aplikacji i zmianie danych. */
-    private fun rescheduleReminders() {
+    /**
+     * Planuje lokalne przypomnienia dla rzeczy "Sprzedane – do wysyłki"
+     * i ANULUJE alarmy wszystkich pozostałych (O7: po zmianie statusu
+     * na Wysłane/Zakończone, usunięciu rzeczy, imporcie kopii itd.).
+     * Zaplanowane ID trzymamy w preferencjach, żeby anulować też alarmy
+     * rzeczy, których już nie ma w magazynie. Bez serwera.
+     */
+    private fun rescheduleReminders(source: List<Item> = items) {
         try {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             if (Build.VERSION.SDK_INT >= 26) {
@@ -2520,27 +3799,47 @@ class MainActivity : Activity() {
             }
             val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
             val enabled = prefs.getBoolean("reminders_on", false)
-            items.filter { it.status == Status.SOLD_SHIP }.forEach { item ->
-                ReminderPlan.reminderTimes(item.soldAt).forEachIndexed { idx, time ->
-                    val intent = Intent(this, ReminderReceiver::class.java).apply {
+            val previousIds = (prefs.getString("reminder_scheduled_ids", "") ?: "")
+                .split(",").mapNotNull { it.trim().toLongOrNull() }.toSet()
+            val plan = ReminderSync.plan(previousIds, source, enabled)
+
+            fun pendingIntent(item: Item?, itemId: Long, idx: Int): PendingIntent {
+                val intent = Intent(this, ReminderReceiver::class.java).apply {
+                    if (item != null) {
                         putExtra("title", "Nadaj paczkę: " +
                             listOf(item.brand, item.name).filter { it.isNotBlank() }
                                 .joinToString(" ").ifBlank { "rzecz" })
                         putExtra("text", "Termin nadania: " +
                             Fmt.dateStr(ShipDeadline.deadline(item.soldAt)) +
                             " (5 dni roboczych od sprzedaży)")
-                        putExtra("id", (item.id % 100000).toInt() * 2 + idx)
                     }
-                    val pi = PendingIntent.getBroadcast(
-                        this, (item.id % 100000).toInt() * 2 + idx, intent,
-                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-                    if (enabled) {
-                        am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, time, pi)
-                    } else {
-                        am.cancel(pi)
+                    putExtra("id", ReminderSync.requestCode(itemId, idx))
+                }
+                return PendingIntent.getBroadcast(
+                    this, ReminderSync.requestCode(itemId, idx), intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            }
+
+            // Anulowanie: rzeczy spoza statusu do wysyłki i usunięte.
+            for (itemId in plan.cancelIds) {
+                for (idx in 0..1) am.cancel(pendingIntent(null, itemId, idx))
+            }
+            // Planowanie: tylko rzeczy do wysyłki z przyszłymi terminami.
+            val scheduled = mutableListOf<Long>()
+            if (enabled) {
+                for (item in source.filter { it.id in plan.scheduleIds }) {
+                    val times = ReminderPlan.reminderTimes(item.soldAt)
+                    times.forEachIndexed { idx, time ->
+                        am.setAndAllowWhileIdle(
+                            AlarmManager.RTC_WAKEUP, time,
+                            pendingIntent(item, item.id, idx))
                     }
+                    if (times.isNotEmpty()) scheduled += item.id
                 }
             }
+            prefs.edit()
+                .putString("reminder_scheduled_ids", scheduled.joinToString(","))
+                .apply()
         } catch (e: Exception) {
             // przypomnienia sa dodatkiem - blad nie moze wywalic aplikacji
         }
@@ -2564,13 +3863,49 @@ class MainActivity : Activity() {
     }
 
     private fun exportBackup() {
-        pendingExport = BackupJson.encode(items)
+        val hasPhotos = items.any { it.photoFile.isNotBlank() }
+        if (!hasPhotos) {
+            startBackupExport(includePhotos = false)
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Kopia zapasowa (za darmo)")
+            .setMessage(
+                "Dołączyć zdjęcia rzeczy do pliku kopii? Plik będzie większy, " +
+                    "ale po przywróceniu zdjęcia wrócą do magazynu."
+            )
+            .setPositiveButton("Ze zdjęciami") { _, _ -> startBackupExport(true) }
+            .setNegativeButton("Bez zdjęć") { _, _ -> startBackupExport(false) }
+            .show()
+    }
+
+    private fun startBackupExport(includePhotos: Boolean) {
+        if (includePhotos) {
+            for (item in items) {
+                item.photoData = try {
+                    val f = java.io.File(photosDir(), item.photoFile)
+                    if (item.photoFile.isNotBlank() && f.exists())
+                        android.util.Base64.encodeToString(f.readBytes(),
+                            android.util.Base64.NO_WRAP) else ""
+                } catch (e: Exception) { "" }
+            }
+        }
+        pendingExport = BackupJson.encode(items, includePhotos)
+        for (item in items) item.photoData = ""
         val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "application/json"
             putExtra(Intent.EXTRA_TITLE, "zyskflip-kopia.json")
         }
         startActivityForResult(intent, reqExportJson)
+    }
+
+    private fun importCsv() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+        }
+        startActivityForResult(intent, reqImportCsv)
     }
 
     private fun importBackup() {
@@ -2584,14 +3919,54 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (resultCode != RESULT_OK) {
+            if (requestCode == reqCameraPhoto) {
+                pendingCameraFile?.delete(); pendingCameraFile = null
+            }
+            return
+        }
+        if (requestCode == reqPickPhoto) {
+            val uri = data?.data ?: return
+            try {
+                val bmp = decodeSampledStream(
+                    { contentResolver.openInputStream(uri) },
+                    ThumbSpec.PHOTO_MAX_PX)
+                val name = bmp?.let { savePhotoCompressed(it) }
+                if (name != null) { setFormPhoto(name); toast("Dodano zdjęcie") }
+                else toast("Nie udało się wczytać zdjęcia")
+            } catch (e: Exception) {
+                toast("Nie udało się wczytać zdjęcia")
+            }
+            return
+        }
+        if (requestCode == reqCameraPhoto) {
+            try {
+                val f = pendingCameraFile
+                val bmp = f?.takeIf { it.exists() }?.let {
+                    decodeSampledFile(it, ThumbSpec.PHOTO_MAX_PX)
+                }
+                val name = bmp?.let { savePhotoCompressed(it) }
+                f?.delete()
+                if (name != null) { setFormPhoto(name); toast("Dodano zdjęcie") }
+                else toast("Nie udało się zapisać zdjęcia")
+            } catch (e: Exception) {
+                toast("Nie udało się zapisać zdjęcia")
+            } finally {
+                pendingCameraFile = null
+            }
+            return
+        }
         val uri: Uri = data?.data ?: return
-        if (resultCode != RESULT_OK) return
         try {
             when (requestCode) {
                 reqExportCsv, reqExportJson -> {
                     val text = pendingExport ?: return
                     contentResolver.openOutputStream(uri)?.use { out ->
                         out.write(text.toByteArray(Charsets.UTF_8))
+                    }
+                    if (requestCode == reqExportJson) {
+                        prefs.edit().putLong("last_backup_at",
+                            System.currentTimeMillis()).apply()
                     }
                     toast("Zapisano plik")
                 }
@@ -2610,9 +3985,68 @@ class MainActivity : Activity() {
                                     "Zastąpią one obecny magazyn (${items.size} rzeczy)."
                             )
                             .setPositiveButton("Przywróć") { _, _ ->
+                                // zdjecia z kopii: zapisz pliki lokalnie
+                                for (item in imported) {
+                                    if (item.photoData.isNotEmpty()) {
+                                        try {
+                                            val bytes = android.util.Base64.decode(
+                                                item.photoData, android.util.Base64.DEFAULT)
+                                            val name = "item_${item.id}_" +
+                                                "${System.currentTimeMillis()}.jpg"
+                                            java.io.File(photosDir(), name)
+                                                .writeBytes(bytes)
+                                            item.photoFile = name
+                                        } catch (e: Exception) {
+                                            item.photoFile = ""
+                                        }
+                                        item.photoData = ""
+                                    } else if (item.photoFile.isNotBlank() &&
+                                        !java.io.File(photosDir(), item.photoFile).exists()) {
+                                        item.photoFile = ""
+                                    }
+                                }
                                 items = imported.toMutableList()
                                 saveItems(); render()
                                 toast("Przywrócono ${imported.size} rzeczy")
+                            }
+                            .setNegativeButton("Anuluj", null)
+                            .show()
+                    }
+                }
+                reqImportCsv -> {
+                    val text = contentResolver.openInputStream(uri)?.use { input ->
+                        input.readBytes().toString(Charsets.UTF_8)
+                    } ?: return
+                    val preview = CsvImport.parse(text)
+                    if (preview == null || preview.items.isEmpty()) {
+                        AlertDialog.Builder(this)
+                            .setTitle("Import CSV")
+                            .setMessage(
+                                "Nie udało się odczytać arkusza. Pierwszy wiersz musi być " +
+                                    "nagłówkiem z kolumną nazwy (np. nazwa;marka;cena_zakupu;" +
+                                    "cena_wystawienia;status). Obsługiwane separatory: " +
+                                    "średnik, przecinek, tabulator."
+                            )
+                            .setPositiveButton("OK", null)
+                            .show()
+                    } else {
+                        val sampleNames = preview.items.take(5)
+                            .joinToString("\n") { "• ${it.name}" }
+                        AlertDialog.Builder(this)
+                            .setTitle("Import CSV — podgląd")
+                            .setMessage(
+                                "Rozpoznane kolumny: ${preview.mappedColumns.joinToString(", ")}\n" +
+                                    "Rzeczy do dodania: ${preview.items.size}" +
+                                    (if (preview.skippedRows > 0)
+                                        " (pominięto wierszy: ${preview.skippedRows})" else "") +
+                                    "\n\n$sampleNames\n\n" +
+                                    "Rzeczy zostaną DODANE do obecnego magazynu " +
+                                    "(${items.size} rzeczy), nic nie zostanie usunięte."
+                            )
+                            .setPositiveButton("Dodaj ${preview.items.size} rzeczy") { _, _ ->
+                                items.addAll(preview.items)
+                                saveItems(); render()
+                                toast("Dodano ${preview.items.size} rzeczy z CSV")
                             }
                             .setNegativeButton("Anuluj", null)
                             .show()

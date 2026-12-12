@@ -29,10 +29,12 @@ object AdsConfig {
     /** Tryb testowy Start.io - TYLKO do testow deweloperskich, nigdy w release. */
     const val STARTIO_TEST_ADS = false
 
-    // Formaty Start.io (v1.1.1) - latwe wylaczenie kazdego z osobna.
-    const val STARTIO_BANNER_ENABLED = true       // dol Pulpitu i Wiecej
-    const val STARTIO_NATIVE_ENABLED = true       // lista Rzeczy, co 4 pozycje
-    const val STARTIO_INTERSTITIAL_ENABLED = true // po akcji, limity w InterstitialCap
+    // v1.3: TYLKO rewarded pelnoekranowa. Banner, native i interstitial
+    // wylaczone flagami, a ich sloty/wywolania usuniete z UI (bez pustych
+    // miejsc i etykiet REKLAMA). Nie wlaczac bez decyzji Antoniego.
+    const val STARTIO_BANNER_ENABLED = false
+    const val STARTIO_NATIVE_ENABLED = false
+    const val STARTIO_INTERSTITIAL_ENABLED = false
 
     // Google AdMob
     const val ADMOB_APP_ID = "ca-app-pub-2505848182864218~1155682765"

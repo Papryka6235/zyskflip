@@ -202,7 +202,17 @@ data class Item(
     var sentAt: Long = 0,
     var parcelSize: String = "Mała",
     var notes: String = "",
-    var sample: Boolean = false
+    var sample: Boolean = false,
+    // v1.2: zrodlo zakupu, miejsce przechowywania, link do ogloszenia
+    // (link tylko zapisywany - aplikacja nie pobiera jego tresci),
+    // nazwa pliku zdjecia w pamieci aplikacji i historia ceny wystawienia.
+    var source: String = "",
+    var storage: String = "",
+    var listingUrl: String = "",
+    var photoFile: String = "",
+    var priceHistory: MutableList<PriceChange> = mutableListOf(),
+    // base64 zdjecia tylko przejsciowo przy eksporcie/imporcie kopii
+    var photoData: String = ""
 ) {
     val totalCosts: Double get() = max(0.0, buyPrice) + max(0.0, costs) + max(0.0, promotion)
     val isSold: Boolean get() = status == Status.SOLD_SHIP || status == Status.SENT || status == Status.DONE
@@ -432,7 +442,8 @@ object Exporter {
         val head = listOf(
             "nazwa", "marka", "kategoria", "rozmiar", "stan", "kolor", "status",
             "cena_zakupu", "koszty", "promocja", "cena_wystawienia", "cena_sprzedazy",
-            "zysk", "data_wystawienia", "data_sprzedazy", "rozmiar_paczki", "notatki"
+            "zysk", "data_wystawienia", "data_sprzedazy", "rozmiar_paczki", "notatki",
+            "zrodlo_zakupu", "miejsce_przechowywania", "link_do_ogloszenia"
         ).joinToString(";")
         val rows = items.map { it ->
             listOf(
@@ -441,7 +452,7 @@ object Exporter {
                 num(it.sellPrice), num(it.profit),
                 if (it.listedAt > 0) Fmt.dateStr(it.listedAt) else "",
                 if (it.soldAt > 0) Fmt.dateStr(it.soldAt) else "",
-                it.parcelSize, it.notes
+                it.parcelSize, it.notes, it.source, it.storage, it.listingUrl
             ).joinToString(";") { c -> csvCell(c) }
         }
         return (listOf(head) + rows).joinToString("\n")
@@ -454,9 +465,9 @@ object Exporter {
 
 /** Minimalny JSON dla kopii zapasowej (bez bibliotek zewnetrznych). */
 object BackupJson {
-    fun encode(items: List<Item>): String {
+    fun encode(items: List<Item>, includePhotos: Boolean = false): String {
         val sb = StringBuilder()
-        sb.append("{\"app\":\"ZyskFlip\",\"version\":1,\"items\":[")
+        sb.append("{\"app\":\"ZyskFlip\",\"version\":2,\"items\":[")
         items.forEachIndexed { idx, it ->
             if (idx > 0) sb.append(",")
             sb.append("{")
@@ -469,6 +480,15 @@ object BackupJson {
             n("listPrice", it.listPrice); n("sellPrice", it.sellPrice); s("status", it.status)
             l("addedAt", it.addedAt); l("listedAt", it.listedAt); l("soldAt", it.soldAt)
             l("sentAt", it.sentAt); s("parcelSize", it.parcelSize); s("notes", it.notes)
+            s("source", it.source); s("storage", it.storage); s("listingUrl", it.listingUrl)
+            s("photoFile", it.photoFile)
+            sb.append("\"priceHistory\":[")
+            it.priceHistory.forEachIndexed { hi, h ->
+                if (hi > 0) sb.append(",")
+                sb.append("{\"at\":").append(h.at).append(",\"price\":").append(h.price).append("}")
+            }
+            sb.append("],")
+            if (includePhotos && it.photoData.isNotEmpty()) s("photoData", it.photoData)
             sb.append("\"sample\":").append(it.sample)
             sb.append("}")
         }
@@ -482,7 +502,7 @@ object BackupJson {
     /** Parsuje kopie zapasowa; zwraca null przy blednym pliku. */
     fun decode(text: String): List<Item>? {
         // walidacja importu: limit rozmiaru pliku i liczby rzeczy
-        if (text.length > 5_000_000) return null
+        if (text.length > 30_000_000) return null
         return try {
             val root = MiniJson.parse(text) as? Map<*, *> ?: return null
             val arr = root["items"] as? List<*> ?: return null
@@ -507,7 +527,20 @@ object BackupJson {
                     status = s("status").takeIf { it in Status.ALL } ?: Status.PREPARE,
                     addedAt = l("addedAt"), listedAt = l("listedAt"), soldAt = l("soldAt"),
                     sentAt = l("sentAt"), parcelSize = s("parcelSize").ifBlank { "Mała" },
-                    notes = s("notes"), sample = m["sample"] as? Boolean ?: false
+                    notes = s("notes"), sample = m["sample"] as? Boolean ?: false,
+                    source = s("source"), storage = s("storage"),
+                    listingUrl = s("listingUrl").take(1000),
+                    photoFile = s("photoFile").filter { it.isLetterOrDigit() || it in "._-" }.take(80),
+                    priceHistory = ((m["priceHistory"] as? List<*>) ?: emptyList<Any>())
+                        .take(200).mapNotNull { h ->
+                            val hm = h as? Map<*, *> ?: return@mapNotNull null
+                            val at = (hm["at"] as? Number)?.toLong() ?: 0L
+                            val pr = (hm["price"] as? Number)?.toDouble() ?: 0.0
+                            if (at > 0 && pr >= 0 && !pr.isNaN() && !pr.isInfinite())
+                                PriceChange(at, pr.coerceAtMost(1_000_000.0)) else null
+                        }.toMutableList(),
+                    photoData = ((m["photoData"] as? String) ?: "")
+                        .takeIf { it.length <= 3_000_000 } ?: ""
                 )
             }
         } catch (e: Exception) {
@@ -737,13 +770,20 @@ object Features {
     val FREE = listOf(
         "kalkulator_podstawowy", "magazyn_bez_limitu", "generator_podstawowy",
         "checklisty", "szablony_podstawowe", "statystyki_pulpit", "ocena_oferty",
-        "przypomnienia_wysylki"
+        "przypomnienia_wysylki", "kopia_zapasowa", "import_csv", "zdjecia_rzeczy",
+        // v1.4 darmowe (F1-F10)
+        "mini_status_dac7", "podglad_historii_ceny", "duplikowanie_rzeczy",
+        "autouzupelnianie", "sortowanie_listy", "cofanie_usuniecia",
+        "skroty_aplikacji", "statystyki_podstawowe"
     )
     val EXTENDED = listOf(
         "statystyki_szczegolowe", "symulator_negocjacji", "symulator_obnizek",
         "sugerowana_cena", "cena_z_zapasem", "licznik_roczny_dac7",
-        "eksport_csv", "kopia_zapasowa", "generator_premium",
-        "szablony_wszystkie", "kalkulator_zestawow"
+        "eksport_csv", "generator_premium",
+        "szablony_wszystkie", "kalkulator_zestawow",
+        // v1.4 rozbudowane (bez statystyk wg marki - decyzja Antoniego)
+        "statystyki_wg_zrodla", "ocena_oferty_v2", "cele_i_prognoza",
+        "generator_v2", "plan_akcji_zalegajacych"
     )
     fun isExtended(feature: String): Boolean = feature in EXTENDED
     fun canUse(feature: String, unlockUntil: Long, now: Long = System.currentTimeMillis()): Boolean =

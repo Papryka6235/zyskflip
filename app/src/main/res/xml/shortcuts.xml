@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="add_item"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_add_item"
+        android:shortcutLongLabel="@string/shortcut_add_item_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="pl.antoni.zyskflip"
+            android:targetClass="pl.antoni.zyskflip.MainActivity">
+            <extra android:name="action" android:value="add_item" />
+        </intent>
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="calculator"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_calculator"
+        android:shortcutLongLabel="@string/shortcut_calculator_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="pl.antoni.zyskflip"
+            android:targetClass="pl.antoni.zyskflip.MainActivity">
+            <extra android:name="action" android:value="calculator" />
+        </intent>
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="offer"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_offer"
+        android:shortcutLongLabel="@string/shortcut_offer_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="pl.antoni.zyskflip"
+            android:targetClass="pl.antoni.zyskflip.MainActivity">
+            <extra android:name="action" android:value="offer" />
+        </intent>
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="to_ship"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_to_ship"
+        android:shortcutLongLabel="@string/shortcut_to_ship_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="pl.antoni.zyskflip"
+            android:targetClass="pl.antoni.zyskflip.MainActivity">
+            <extra android:name="action" android:value="to_ship" />
+        </intent>
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+</shortcuts>

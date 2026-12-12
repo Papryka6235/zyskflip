@@ -68,19 +68,32 @@ w najnowszym wydaniu, w sekcji **Assets**, jest plik `zyskflip.apk` do pobrania.
 - ✎ **Generator ogłoszenia** — tytuł i opis gotowe do wklejenia na Vinted
 - ✅ **Checklisty** zdjęć i wysyłki z postępem
 - 💬 **2 podstawowe szablony odpowiedzi** do kupujących
-- 🏠 **Pulpit** — zysk w tym miesiącu, wystawione, do wysyłki, zalegające
+- 🏠 **Pulpit** — zysk w tym miesiącu i tygodniu, sprzedane w miesiącu,
+  wystawione, do wysyłki, zalegające
+- 🧾 **Mini-status DAC7** — liczba i suma sprzedaży w roku oraz progi
+  raportowania (szczegóły w statystykach rozbudowanych)
+- 📦 **Wygodny magazyn** — duplikowanie rzeczy, autouzupełnianie marki/
+  źródła/miejsca, sortowanie listy, cofanie usunięcia, podgląd historii ceny
+- ⚡ **Skróty aplikacji** — Kalkulator, Ocena oferty, Do wysyłki (przytrzymaj ikonę)
 
 ### 🔓 Rozbudowane dane — po reklamie z nagrodą na 24 godziny
 
 Jedna obejrzana reklama z nagrodą (tylko po Twoim tapnięciu)
 odblokowuje na 24 godziny:
 
-- 📊 statystyki szczegółowe z wykresem zysku wg miesięcy i kategorii
+- 📊 statystyki szczegółowe z wykresem zysku wg miesięcy, kategorii
+  i źródła zakupu (ranking: gdzie kupować, żeby zarabiać)
+- 🎯 ocena oferty v2 — maks. cena zakupu dla marży 25/35/45/55%, rezerwa
+  na negocjacje, werdykt „kup teraz / negocjuj do X / odpuść” i zapis
+  do magazynu jednym tapnięciem
+- 🏁 cele sprzedażowe i prognoza zysku miesiąca (szacunkowa)
+- 📋 plan akcji dla zalegających ogłoszeń (obniż / odśwież / zestaw / Podbicie)
 - 🤝 symulator negocjacji (-10/-20/-30%) i obniżek cen
 - 🎯 sugerowaną cenę z ceny sklepowej i stanu, cenę wystawienia z zapasem
-- 🧾 licznik roczny sprzedaży (informacyjnie o DAC7)
-- 📤 eksport CSV i kopię zapasową JSON (eksport/import)
-- ✨ generator premium (dodatkowe tytuły i opisy) i wszystkie szablony
+- 🧾 szczegóły licznika rocznego DAC7 (oba progi, kurs EUR)
+- 📤 eksport CSV (kopia zapasowa JSON i import CSV zawsze za darmo)
+- ✨ generator premium i v2 (ton opisu, słowa kluczowe, wymiary, stopka)
+  oraz wszystkie szablony
 - 🛍️ kalkulator rabatu na zestawy
 
 Twoje dane nigdy nie znikają — po wygaśnięciu odblokowania klasyczne dane
@@ -117,10 +130,11 @@ i w pliku `zyskflip.apk.sha256` przy wydaniu.
 ## Prywatność
 
 - Bez konta; rzeczy i ustawienia zostają lokalnie na telefonie
-- Reklamy Start.io (zapasowo Google AdMob): z nagrodą tylko po Twoim
-  tapnięciu, dyskretny banner na dole Pulpitu i Więcej, oznaczone reklamy
-  w liście rzeczy i rzadko reklama pełnoekranowa po zakończonej akcji
-  (maks. 1 na 5 minut i 3 dziennie); dostawcy reklam mogą przetwarzać
+- Jedyna reklama: pełnoekranowa reklama z nagrodą (Start.io, zapasowo
+  Google AdMob) tylko po Twoim tapnięciu — odblokowanie rozbudowanych
+  danych na 24 h albo dobrowolne wsparcie twórcy w zakładce Więcej
+  (w podziękowaniu też 24 h rozbudowanych danych). Bez bannerów
+  i wyskakujących reklam; dostawcy reklam mogą przetwarzać
   identyfikator reklamowy urządzenia i adres IP
 - Zgoda RODO (UMP) przed pierwszą reklamą; zmiana zgody:
   Więcej → Ustawienia prywatności reklam
@@ -147,11 +161,26 @@ Google AdMob — czasem żadna sieć nie ma reklamy dla Twojego regionu.
 Klasyczne dane działają dalej za darmo.
 
 **Czy moje dane są wysyłane na serwer?**
-Nie. Rzeczy i ustawienia zostają na telefonie. Jedyny ruch sieciowy to
-reklama z nagrodą (Start.io / Google AdMob) po Twoim tapnięciu.
+Nie. Rzeczy i ustawienia zostają na telefonie. Ruch sieciowy to reklamy (Start.io / Google AdMob) oraz raz dziennie
+sprawdzenie pliku wersji na GitHub Pages, czy jest aktualizacja.
 
 ## Roadmapa
 
+- **v1.4** — szybszy magazyn (miniatury zdjęć, lista po 50, płynna
+  wyszukiwarka), poprawne anulowanie przypomnień po wysyłce paczki;
+  za darmo: mini-status DAC7, podgląd historii ceny, duplikowanie,
+  autouzupełnianie, sortowanie, cofanie usunięcia, skróty aplikacji,
+  statystyki podstawowe; rozbudowane: ranking źródeł zakupu, ocena
+  oferty v2, cele i prognoza miesiąca, generator v2, plan akcji
+  dla zalegających
+- **v1.3** — poprawka wypełnienia dolnej nawigacji, jeden przycisk
+  dodawania rzeczy, przycisk wsparcia twórcy w Więcej (reklama z nagrodą,
+  w podziękowaniu 24 h rozbudowanych danych); tylko reklama rewarded,
+  bez bannerów, reklam w liście i wyskakujących reklam
+- **v1.2** — zdjęcia rzeczy, źródło/miejsce/link, import CSV z arkusza,
+  darmowa kopia zapasowa, zalegające z podpowiedzią obniżki i historią ceny,
+  licznik DAC7 z oboma progami, widżet wysyłek, onboarding, sprawdzanie
+  aktualizacji i awaryjne odblokowanie, gdy reklama jest niedostępna
 - **v1.1.1** — poprawka wyśrodkowania ikon i kolorowych kafelków ikon
 - **v1.1** — nowy czarno-złoty wygląd premium, ocena oferty, przypomnienia o wysyłce
 - **v1.0** — kalkulator, magazyn, generator, statystyki, rozbudowane dane
@@ -159,11 +188,9 @@ reklama z nagrodą (Start.io / Google AdMob) po Twoim tapnięciu.
 - dalej — powiadomienia o terminach wysyłki, raport miesięczny,
   przygotowanie do Google Play
 
-## Wsparcie i kontakt
+## Wsparcie
 
-<!-- TODO: uzupełnij przed publikacją -->
 - Błędy i pomysły: zakładka **Issues** w tym repozytorium
-- Kontakt: _[do uzupełnienia]_
 
 ## Budowanie ze źródeł
 

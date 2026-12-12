@@ -337,6 +337,429 @@ fun main() {
         !InterstitialCap.canShow(InterstitialCap.State(), capT0, "2026-12-12",
             enabled = false))
 
+    // --- v1.2: plan B na brak reklamy ---
+    val emg = EmergencyUnlock.grant(0L, 1_000_000L)
+    check("awaryjne odblokowanie na 24 h", emg == 1_000_000L + Unlock.DURATION_MS)
+    check("awaryjne nie skraca aktywnego odblokowania",
+        EmergencyUnlock.grant(emg + 1000, 1_000_000L) == emg + 1000)
+    check("kopia zapasowa darmowa (poza paywallem)",
+        Features.canUse("kopia_zapasowa", 0L, 1_000_000L))
+    check("import CSV darmowy", Features.canUse("import_csv", 0L, 1_000_000L))
+    check("eksport CSV nadal rozbudowany",
+        !Features.canUse("eksport_csv", 0L, 1_000_000L))
+
+    // --- v1.2: przypomnienie o kopii ---
+    check("przypomnienie kopii: brak kopii i sa rzeczy",
+        BackupReminder.isDue(3, 0L, 0L, 1_000_000L))
+    check("przypomnienie kopii: brak rzeczy = brak przypomnienia",
+        !BackupReminder.isDue(0, 0L, 0L, 1_000_000L))
+    check("przypomnienie kopii: swieza kopia",
+        !BackupReminder.isDue(3, 1_000_000L, 0L, 1_000_000L + 86_400_000L))
+    check("przypomnienie kopii: po 14 dniach",
+        BackupReminder.isDue(3, 1_000_000L, 0L, 1_000_000L + BackupReminder.INTERVAL_MS))
+    check("przypomnienie kopii: odlozone (snooze)",
+        !BackupReminder.isDue(3, 0L, 2_000_000L, 1_000_000L))
+
+    // --- v1.2: sprawdzanie aktualizacji ---
+    val upd = UpdateCheck.parse(
+        "{\"versionCode\":5,\"versionName\":\"1.3\",\"url\":\"https://github.com/Papryka6235/zyskflip/releases/tag/v1.3\",\"notes\":\"Nowe funkcje\"}")
+    check("aktualizacja: parsowanie version.json", upd != null && upd.versionCode == 5)
+    check("aktualizacja: nowsza wersja wykryta", upd != null && UpdateCheck.isNewer(upd, 4))
+    check("aktualizacja: ta sama wersja to nie aktualizacja",
+        upd != null && !UpdateCheck.isNewer(upd, 5))
+    check("aktualizacja: bledny JSON = null", UpdateCheck.parse("nie json") == null)
+    check("aktualizacja: link http odrzucony",
+        UpdateCheck.parse("{\"versionCode\":9,\"url\":\"http://example.com/x\"}") == null)
+
+    // --- v1.2: pola rzeczy + historia ceny w kopii JSON, zgodnosc ze stara kopia ---
+    val histItem = Item(id = 77, name = "Płaszcz", brand = "Zara", listPrice = 80.0,
+        source = "lumpeks", storage = "pudełko 2", listingUrl = "https://www.vinted.pl/items/1",
+        photoFile = "item_77.jpg")
+    PriceHistory.record(histItem, 80.0, 1000L)
+    PriceHistory.record(histItem, 80.0, 2000L)
+    PriceHistory.record(histItem, 65.0, 3000L)
+    check("historia ceny: bez dubli tej samej ceny", histItem.priceHistory.size == 2)
+    check("historia ceny: etykieta", PriceHistory.label(histItem) == "80,00 zł → 65,00 zł")
+    val enc2 = BackupJson.encode(listOf(histItem))
+    val dec2 = BackupJson.decode(enc2)
+    check("kopia v2: nowe pola zachowane", dec2 != null && dec2.size == 1 &&
+        dec2[0].source == "lumpeks" && dec2[0].storage == "pudełko 2" &&
+        dec2[0].listingUrl.contains("vinted.pl") && dec2[0].photoFile == "item_77.jpg" &&
+        dec2[0].priceHistory.size == 2 && dec2[0].priceHistory[1].price == 65.0)
+    val oldBackup = "{\"app\":\"ZyskFlip\",\"version\":1,\"items\":[{\"id\":5,\"name\":\"Stara rzecz\"," +
+        "\"brand\":\"H&M\",\"category\":\"Inne\",\"size\":\"M\",\"condition\":\"Dobry\",\"color\":\"\"," +
+        "\"buyPrice\":10.0,\"costs\":1.0,\"promotion\":0.0,\"listPrice\":30.0,\"sellPrice\":0.0," +
+        "\"status\":\"Wystawione\",\"addedAt\":1000,\"listedAt\":2000,\"soldAt\":0,\"sentAt\":0," +
+        "\"parcelSize\":\"Mała\",\"notes\":\"\",\"sample\":false}]}"
+    val decOld = BackupJson.decode(oldBackup)
+    check("stara kopia v1 importuje sie (migracja bez utraty)",
+        decOld != null && decOld.size == 1 && decOld[0].name == "Stara rzecz" &&
+            decOld[0].source == "" && decOld[0].priceHistory.isEmpty())
+    val withPhoto = histItem.copy(photoData = "aGVsbG8=")
+    check("kopia bez zdjec: brak photoData",
+        !BackupJson.encode(listOf(withPhoto)).contains("photoData"))
+    val decPhoto = BackupJson.decode(BackupJson.encode(listOf(withPhoto), includePhotos = true))
+    check("kopia ze zdjeciami: photoData zachowane",
+        decPhoto != null && decPhoto[0].photoData == "aGVsbG8=")
+
+    // --- v1.2: import CSV (format PL: srednik, przecinek dziesietny) ---
+    val csvPl = "nazwa;marka;cena_zakupu;cena_wystawienia;status;data_wystawienia;zrodlo_zakupu\n" +
+        "\"Kurtka; zimowa\";Reserved;25,50;69,00;Wystawione;01.12.2026;lumpeks\n" +
+        "Sneakersy;Adidas;60;149;Sprzedane – do wysyłki;;wyprzedaż\n" +
+        ";Bez nazwy;10;20;Wystawione;;\n"
+    val prev = CsvImport.parse(csvPl, now = date(2026, 12, 12))
+    check("CSV PL: 2 rzeczy, 1 pominieta", prev != null && prev.items.size == 2 && prev.skippedRows == 1)
+    check("CSV PL: srednik wykryty", prev != null && prev.delimiter == ';')
+    check("CSV PL: cudzyslowy i srednik w nazwie",
+        prev != null && prev.items[0].name == "Kurtka; zimowa")
+    eq("CSV PL: przecinek dziesietny", prev!!.items[0].buyPrice, 25.50)
+    check("CSV PL: data wystawienia", prev.items[0].listedAt == CsvImport.parseDate("01.12.2026"))
+    check("CSV PL: zrodlo zakupu", prev.items[0].source == "lumpeks")
+    check("CSV PL: status sprzedane", prev.items[1].status == Status.SOLD_SHIP)
+    val csvEn = "name,brand,buy_price,price\nDress,Zara,10.5,40\n"
+    val prevEn = CsvImport.parse(csvEn, now = date(2026, 12, 12))
+    check("CSV EN: przecinek i naglowki EN",
+        prevEn != null && prevEn.items.size == 1 && prevEn.items[0].listPrice == 40.0)
+    check("CSV bez kolumny nazwy = null", CsvImport.parse("marka;cena\nZara;10\n") == null)
+    check("CSV pusty = null", CsvImport.parse("") == null)
+    val roundTrip = CsvImport.parse(Exporter.toCsv(listOf(histItem)), now = date(2026, 12, 12))
+    check("CSV round-trip eksport->import",
+        roundTrip != null && roundTrip.items.size == 1 && roundTrip.items[0].name == "Płaszcz" &&
+            roundTrip.items[0].source == "lumpeks")
+
+    // --- v1.2: zalegajace z akcja ---
+    val staleNow = date(2026, 12, 12)
+    val staleItem = Item(name = "Sukienka", buyPrice = 20.0, costs = 5.0, listPrice = 100.0,
+        status = Status.LISTED, listedAt = staleNow - 40L * 86_400_000L)
+    val adv = StaleAction.advice(staleItem, staleNow)
+    eq("zalegajace >30 dni: podpowiedz -20%", adv.suggestedPrice, 80.0)
+    eq("zalegajace: cena minimalna = koszty", adv.minPrice, 25.0)
+    eq("zalegajace: zysk przy podpowiedzi", adv.profitAtSuggested, 55.0)
+    val stale14 = staleItem.copy(listedAt = staleNow - 20L * 86_400_000L)
+    eq("zalegajace >14 dni: podpowiedz -10%",
+        StaleAction.advice(stale14, staleNow).suggestedPrice, 90.0)
+    val nearMin = Item(name = "Bluza", buyPrice = 45.0, costs = 5.0, listPrice = 55.0,
+        status = Status.LISTED, listedAt = staleNow - 40L * 86_400_000L)
+    val advMin = StaleAction.advice(nearMin, staleNow)
+    eq("zalegajace: nie ponizej ceny minimalnej", advMin.suggestedPrice, 50.0)
+    check("zalegajace: flaga ceny minimalnej", advMin.atMinPrice)
+    check("checklista odswiezenia niepusta", StaleAction.refreshChecklist.size >= 5)
+
+    // --- v1.2: DAC7 v2 (oba progi) ---
+    val dacNow = date(2026, 12, 12)
+    val dacItems = (1..30).map {
+        Item(name = "R$it", status = Status.DONE, sellPrice = 100.0, soldAt = date(2026, 6, 1))
+    }
+    val dac = Dac7.status(dacItems, 4.30, dacNow)
+    check("DAC7: prog 30 sprzedazy osiagniety", dac.countReached && dac.yearCount == 30)
+    eq("DAC7: suma roku", dac.yearSumZl, 3000.0)
+    eq("DAC7: prog 2000 EUR w zl przy kursie 4,30", dac.sumThresholdZl, 8600.0)
+    check("DAC7: prog sumy nieosiagniety przy 3000 zl", !dac.sumReached)
+    val dacBig = Dac7.status(listOf(
+        Item(name = "Droga", status = Status.DONE, sellPrice = 9000.0, soldAt = date(2026, 11, 1))
+    ), 4.30, dacNow)
+    check("DAC7: prog sumy osiagniety przy 9000 zl", dacBig.sumReached && dacBig.anyReached)
+    val dacRate = Dac7.status(dacItems, 0.0, dacNow)
+    eq("DAC7: bledny kurs = domyslny", dacRate.eurRate, Dac7.DEFAULT_EUR_RATE)
+    val dacQuarter = Dac7.status(listOf(
+        Item(name = "Q", status = Status.DONE, sellPrice = 500.0, soldAt = date(2026, 12, 1)),
+        Item(name = "Old", status = Status.DONE, sellPrice = 700.0, soldAt = date(2026, 2, 1))
+    ), 4.30, dacNow)
+    eq("DAC7: suma biezacego kwartalu", dacQuarter.quarterSumZl, 500.0)
+    eq("DAC7: limit dzialalnosci nierejestrowanej 2026",
+        Dac7.UNREGISTERED_QUARTER_LIMIT_2026, 10813.50)
+
+    // --- v1.2: widzet wysylek ---
+    val shipNow = date(2026, 12, 14) // poniedzialek
+    val shipItems = listOf(
+        Item(name = "Dzis", status = Status.SOLD_SHIP, soldAt = date(2026, 12, 7)),
+        Item(name = "Jutro", status = Status.SOLD_SHIP, soldAt = date(2026, 12, 8)),
+        Item(name = "Pozniej", status = Status.SOLD_SHIP, soldAt = date(2026, 12, 11)),
+        Item(name = "Wystawiona", status = Status.LISTED, listedAt = date(2026, 12, 1))
+    )
+    val shipSum = ShipWidget.summary(shipItems, shipNow)
+    check("widzet: dzis/jutro policzone",
+        shipSum.todayCount + shipSum.tomorrowCount + shipSum.overdueCount >= 1)
+    check("widzet: etykieta niepusta", ShipWidget.label(shipSum).isNotBlank())
+    check("widzet: brak paczek",
+        ShipWidget.label(ShipWidget.summary(emptyList(), shipNow)).contains("Brak"))
+
+    // --- v1.2.1: jeden przycisk dodawania (pusty stan vs regularny) ---
+    check("przycisk: pusty magazyn tylko wielki w karcie",
+        AddButtonVisibility.showEmptyStateAdd(0) &&
+            !AddButtonVisibility.showRegularAdd(0))
+    check("przycisk: jedna rzecz tylko gorny/szybki",
+        !AddButtonVisibility.showEmptyStateAdd(1) &&
+            AddButtonVisibility.showRegularAdd(1))
+    check("przycisk: wiele rzeczy tylko gorny/szybki",
+        !AddButtonVisibility.showEmptyStateAdd(25) &&
+            AddButtonVisibility.showRegularAdd(25))
+    check("przycisk: nigdy oba naraz",
+        (0..5).none {
+            AddButtonVisibility.showEmptyStateAdd(it) &&
+                AddButtonVisibility.showRegularAdd(it)
+        })
+
+    // --- v1.3: wsparcie twórcy reklamą z realną nagrodą 24 h ---
+    val supportNow = date(2026, 12, 12)
+    check("wsparcie: nagroda to pelne 24 h",
+        SupportAd.grant(0L, supportNow) == supportNow + Unlock.DURATION_MS)
+    check("wsparcie: nie skraca aktywnego odblokowania",
+        SupportAd.grant(supportNow + 48L * 3600_000, supportNow) ==
+            supportNow + 48L * 3600_000)
+    check("wsparcie: opis mowi o nagrodzie 24 h i dobrowolnosci",
+        SupportAd.DESCRIPTION.contains("24 godziny") &&
+            SupportAd.DESCRIPTION.contains("Dobrowolne"))
+    check("wsparcie: brak zachety do klikania",
+        SupportAd.DESCRIPTION.contains("Nie musisz klikać"))
+    check("wsparcie: niedostepna reklama bez awaryjnego odblokowania",
+        !SupportAd.UNAVAILABLE.contains("awaryjnie") &&
+            SupportAd.UNAVAILABLE.contains("niedostępna"))
+
+    // --- v1.4 O7: anulowanie alarmow po zmianie statusu / usunieciu ---
+    val remItems = listOf(
+        Item(id = 11, name = "Do wysylki", status = Status.SOLD_SHIP, soldAt = date(2026, 12, 10)),
+        Item(id = 12, name = "Wyslana", status = Status.SENT, soldAt = date(2026, 12, 8)),
+        Item(id = 13, name = "Zakonczona", status = Status.DONE, soldAt = date(2026, 12, 1)),
+        Item(id = 14, name = "Wystawiona", status = Status.LISTED, listedAt = date(2026, 12, 1))
+    )
+    val remPlan = ReminderSync.plan(setOf(11L, 12L, 13L, 99L), remItems, enabled = true)
+    check("O7: alarm tylko dla do wysylki", remPlan.scheduleIds == listOf(11L))
+    check("O7: anulowanie wyslanej/zakonczonej/usunietej (99)",
+        remPlan.cancelIds.containsAll(listOf(12L, 13L, 14L, 99L)) && 11L !in remPlan.cancelIds)
+    val remOff = ReminderSync.plan(setOf(11L), remItems, enabled = false)
+    check("O7: wylaczone przypomnienia anulują wszystkie",
+        remOff.scheduleIds.isEmpty() && 11L in remOff.cancelIds)
+    check("O7: kod alarmu zgodny ze starym wzorem",
+        ReminderSync.requestCode(123456L, 1) == (123456 % 100000) * 2 + 1)
+
+    // --- v1.4 O2/O8: miniatury i inSampleSize ---
+    check("O2: nazwa miniatury", ThumbSpec.thumbFileName("item_1.jpg") == "thumb_item_1.jpg")
+    check("O2: miniatura 320px", ThumbSpec.THUMB_MAX_PX == 320)
+    check("O8: sample 8000x6000 do 1024", ThumbSpec.sampleSize(8000, 6000, 1024) == 4)
+    check("O8: sample malego zdjecia = 1", ThumbSpec.sampleSize(800, 600, 1024) == 1)
+    check("O8: sample do miniatury 320", ThumbSpec.sampleSize(1024, 768, 320) == 2)
+    check("O8: sample blednych wymiarow = 1", ThumbSpec.sampleSize(0, 0, 320) == 1)
+
+    // --- v1.4 O3/O4/O5/O6/O10: paginacja, debounce, animacje, widzet ---
+    val hundred = (1..120).toList()
+    check("O3: pierwsza strona 50", ListPaging.page(hundred, 50).size == 50)
+    check("O3: jest wiecej", ListPaging.hasMore(120, 50) && !ListPaging.hasMore(50, 50))
+    check("O3: nastepna strona +50", ListPaging.nextVisible(50) == 100)
+    check("O4: debounce wyszukiwarki 250ms", UiPerf.SEARCH_DEBOUNCE_MS == 250L)
+    check("O5: stagger maks. 8 kart",
+        UiPerf.staggerCount(500) == 8 && UiPerf.staggerCount(3) == 3)
+    check("O6: debounce zapisu dodatni", UiPerf.SAVE_DEBOUNCE_MS in 100..1000)
+    check("O10: widzet co 6h", UiPerf.WIDGET_UPDATE_MS == 6L * 60 * 60 * 1000)
+
+    // --- v1.4 F1/F10: mini-DAC7 i statystyki podstawowe (darmowe) ---
+    val basicNow = date(2026, 12, 12) // sobota; tydzien od pon. 7.12
+    val basicItems = listOf(
+        Item(name = "A", status = Status.DONE, buyPrice = 10.0, sellPrice = 50.0,
+            soldAt = date(2026, 12, 11)),
+        Item(name = "B", status = Status.DONE, buyPrice = 10.0, sellPrice = 30.0,
+            soldAt = date(2026, 12, 2)),
+        Item(name = "C", status = Status.DONE, buyPrice = 10.0, sellPrice = 100.0,
+            soldAt = date(2026, 3, 1)),
+        Item(name = "D", status = Status.LISTED, listPrice = 80.0,
+            listedAt = date(2026, 12, 10))
+    )
+    val basic = BasicStatsCalc.compute(basicItems, basicNow)
+    check("F10: sprzedane w miesiacu", basic.soldThisMonth == 2)
+    eq("F10: zysk tygodnia (tylko A)", basic.profitThisWeek, 40.0)
+    eq("F10: zysk miesiaca", basic.profitThisMonth, 60.0)
+    check("F1: mini-DAC7 liczba w roku", basic.yearSalesCount == 3)
+    eq("F1: mini-DAC7 suma w roku", basic.yearSalesSum, 180.0)
+    check("F1: etykieta mini-DAC7 z progami",
+        BasicStatsCalc.miniDac7Label(basic).contains("30 sprzedaży") &&
+            BasicStatsCalc.miniDac7Label(basic).contains("2000 EUR"))
+    check("F1/F10: darmowe, nie rozbudowane",
+        !Features.isExtended("mini_status_dac7") &&
+            !Features.isExtended("statystyki_podstawowe"))
+
+    // --- v1.4 F2: podglad historii ceny (darmowy) ---
+    val histItem14 = Item(name = "H", listPrice = 60.0, priceHistory = mutableListOf(
+        PriceChange(date(2026, 11, 1), 80.0), PriceChange(date(2026, 11, 20), 65.0),
+        PriceChange(date(2026, 12, 5), 60.0)))
+    check("F2: historia 80 -> 65 -> 60",
+        PriceHistoryPreview.label(histItem14)!!.contains("80") &&
+            PriceHistoryPreview.label(histItem14)!!.contains("60"))
+    check("F2: data ostatniej zmiany",
+        PriceHistoryPreview.lastChangeLabel(histItem14)!!.contains("05.12.2026"))
+    check("F2: brak historii = null",
+        PriceHistoryPreview.label(Item(name = "X")) == null)
+
+    // --- v1.4 F3: duplikowanie rzeczy ---
+    val orig = Item(id = 5, name = "Kurtka", brand = "Reserved", category = "Ubrania damskie",
+        size = "M", buyPrice = 25.0, costs = 3.0, promotion = 4.99, listPrice = 69.0,
+        sellPrice = 65.0, status = Status.DONE, listedAt = date(2026, 11, 1),
+        soldAt = date(2026, 11, 20), source = "lumpeks", storage = "pudlo 2",
+        listingUrl = "https://example.invalid/x", photoFile = "item_5.jpg", sample = true)
+    val dup = ItemDuplicator.duplicate(orig, newId = 777, now = basicNow)
+    check("F3: kopia zachowuje marke/kategorie/zrodlo/miejsce/koszty",
+        dup.brand == "Reserved" && dup.category == "Ubrania damskie" &&
+            dup.source == "lumpeks" && dup.storage == "pudlo 2" && dup.costs == 3.0)
+    check("F3: kopia resetuje status/daty/sprzedaz/zdjecie/link",
+        dup.status == Status.PREPARE && dup.soldAt == 0L && dup.sellPrice == 0.0 &&
+            dup.photoFile.isEmpty() && dup.listingUrl.isEmpty() && !dup.sample &&
+            dup.id == 777L && dup.priceHistory.isEmpty())
+
+    // --- v1.4 F4: autouzupelnianie ---
+    val acItems = listOf(
+        Item(brand = "Zara", source = "lumpeks", storage = "pudlo 1"),
+        Item(brand = "Zara", source = "wyprzedaz", storage = "pudlo 1"),
+        Item(brand = "H&M", source = "lumpeks", storage = ""),
+        Item(brand = " ", source = "", storage = "polka")
+    )
+    check("F4: marki najczestsze najpierw, bez pustych",
+        AutoComplete.brands(acItems) == listOf("Zara", "H&M"))
+    check("F4: zrodla i miejsca",
+        AutoComplete.sources(acItems).first() == "lumpeks" &&
+            AutoComplete.storages(acItems).first() == "pudlo 1")
+
+    // --- v1.4 F5: sortowanie ---
+    val sortItems = listOf(
+        Item(id = 1, name = "stara droga", listPrice = 100.0, buyPrice = 90.0,
+            status = Status.LISTED, addedAt = date(2026, 11, 1), listedAt = date(2026, 11, 2)),
+        Item(id = 2, name = "nowa tania", listPrice = 30.0, buyPrice = 5.0,
+            status = Status.LISTED, addedAt = date(2026, 12, 10), listedAt = date(2026, 12, 10)),
+        Item(id = 3, name = "do wysylki", listPrice = 50.0, sellPrice = 50.0,
+            status = Status.SOLD_SHIP, addedAt = date(2026, 12, 1),
+            soldAt = date(2026, 12, 11))
+    )
+    check("F5: najnowsze", ItemSort.sort(sortItems, ItemSort.NEWEST).first().id == 2L)
+    check("F5: najstarsze", ItemSort.sort(sortItems, ItemSort.OLDEST).first().id == 1L)
+    check("F5: cena rosnaco", ItemSort.sort(sortItems, ItemSort.PRICE_ASC).first().id == 2L)
+    check("F5: cena malejaco", ItemSort.sort(sortItems, ItemSort.PRICE_DESC).first().id == 1L)
+    check("F5: zysk malejaco", ItemSort.sort(sortItems, ItemSort.PROFIT_DESC).first().id == 3L)
+    check("F5: termin wysylki na gorze",
+        ItemSort.sort(sortItems, ItemSort.SHIP_DEADLINE).first().id == 3L)
+    check("F5: domyslne jak wczesniej (status)",
+        ItemSort.sort(sortItems, ItemSort.DEFAULT).first().status == Status.LISTED)
+
+    // --- v1.4 rozbudowane: statystyki wg zrodla (BEZ marek) ---
+    val srcItems = listOf(
+        Item(name = "1", brand = "Zara", source = "lumpeks", status = Status.DONE,
+            buyPrice = 10.0, sellPrice = 50.0, listedAt = date(2026, 11, 1),
+            soldAt = date(2026, 11, 11)),
+        Item(name = "2", brand = "H&M", source = "lumpeks", status = Status.DONE,
+            buyPrice = 20.0, sellPrice = 60.0, listedAt = date(2026, 11, 1),
+            soldAt = date(2026, 11, 21)),
+        Item(name = "3", brand = "Zara", source = "wyprzedaz", status = Status.DONE,
+            buyPrice = 30.0, sellPrice = 40.0, soldAt = date(2026, 11, 15)),
+        Item(name = "4", brand = "Zara", source = "lumpeks", status = Status.LISTED,
+            listPrice = 70.0, listedAt = date(2026, 12, 1)),
+        Item(name = "5", brand = "Nike", source = "", status = Status.DONE,
+            buyPrice = 5.0, sellPrice = 25.0, soldAt = date(2026, 11, 15))
+    )
+    val ranking = SourceStats.ranking(srcItems)
+    check("zrodlo: ranking wg zysku (lumpeks pierwszy)",
+        ranking.first().source == "lumpeks")
+    eq("zrodlo: zysk lumpeksu", ranking.first().profit, 80.0)
+    eq("zrodlo: sredni zysk lumpeksu", ranking.first().avgProfit, 40.0)
+    eq("zrodlo: sredni czas sprzedazy lumpeksu",
+        ranking.first().avgDaysToSell!!, 15.0)
+    check("zrodlo: sprzedane/niesprzedane lumpeksu",
+        ranking.first().soldCount == 2 && ranking.first().unsoldCount == 1)
+    check("zrodlo: puste zrodlo jako nie podano",
+        ranking.any { it.source == SourceStats.UNKNOWN })
+    check("zrodlo: rozbudowane, marki nie ma w funkcjach",
+        Features.isExtended("statystyki_wg_zrodla") &&
+            Features.EXTENDED.none { it.contains("mark") } &&
+            Features.FREE.none { it.contains("mark") })
+
+    // --- v1.4 rozbudowane: ocena oferty v2 ---
+    eq("ocena v2: maks zakup marza 45% przy odsprzedazy 100 kosztach 5",
+        OfferEvalV2.maxBuyForMargin(100.0, 5.0, 45.0), 50.0)
+    val v2 = OfferEvalV2.evaluate(offerPrice = 40.0, resalePrice = 100.0,
+        costs = 5.0, targetProfit = 30.0, negotiationReservePct = 10.0,
+        promotionCost = 5.0)
+    check("ocena v2: tabela marz 25/35/45/55",
+        v2.marginTable.map { it.first } == listOf(25.0, 35.0, 45.0, 55.0))
+    eq("ocena v2: rezerwa negocjacji 10% odsprzedazy", v2.negotiationReserve, 10.0)
+    eq("ocena v2: maks zakup z rezerwa i Podbiciem", v2.maxBuyWithReserve, 50.0)
+    check("ocena v2: kup teraz przy ofercie 40", v2.verdict.startsWith("Kup teraz"))
+    val v2nego = OfferEvalV2.evaluate(60.0, 100.0, 5.0, 30.0, 10.0, 5.0)
+    check("ocena v2: negocjuj do 50 przy ofercie 60",
+        v2nego.verdict.startsWith("Negocjuj do") && v2nego.verdict.contains("50"))
+    val v2no = OfferEvalV2.evaluate(90.0, 100.0, 5.0, 30.0, 10.0, 5.0)
+    check("ocena v2: odpusc przy ofercie 90", v2no.verdict.startsWith("Odpuść"))
+    check("ocena v2: rozbudowane, podstawa darmowa",
+        Features.isExtended("ocena_oferty_v2") && !Features.isExtended("ocena_oferty"))
+
+    // --- v1.4 rozbudowane: cele i prognoza ---
+    val goal = Goals.progress(300.0, 500.0)
+    check("cele: postep 60%", abs(goal.fraction - 0.6f) < 0.001f && !goal.reached)
+    eq("cele: brakuje 200", goal.remaining, 200.0)
+    check("cele: osiagniety", Goals.progress(600.0, 500.0).reached)
+    check("cele: brak celu = brak postepu", Goals.progress(100.0, 0.0).fraction == 0f)
+    val forecast = Forecast.monthProfit(basicItems, basicNow)
+    eq("prognoza: zrealizowane w grudniu", forecast.realized, 60.0)
+    check("prognoza: dzien/miesiac", forecast.dayOfMonth == 12 && forecast.daysInMonth == 31)
+    eq("prognoza: tempo 5 zl/dzien", forecast.pacePerDay, 5.0)
+    eq("prognoza: projekcja 155 zl", forecast.projected, 155.0)
+    check("cele/prognoza: rozbudowane", Features.isExtended("cele_i_prognoza"))
+
+    // --- v1.4 rozbudowane: generator v2 lekki ---
+    val genInp = ListingInput(brand = "Zara", name = "Sukienka midi",
+        category = "Ubrania damskie", size = "M", condition = "Bardzo dobry",
+        color = "zielony", flaws = "", parcelSize = "Mała")
+    val genSales = ListingGenV2.description(genInp, ListingGenV2.TONE_SALES,
+        "Wysyłam w 24 h.")
+    check("generator v2: stopka sprzedawcy", genSales.contains("Wysyłam w 24 h."))
+    check("generator v2: slowa kluczowe kategorii",
+        genSales.contains("Słowa kluczowe:") && genSales.contains("damskie"))
+    val genShort = ListingGenV2.description(genInp, ListingGenV2.TONE_SHORT, "")
+    check("generator v2: ton krotki krotszy od sprzedazowego",
+        genShort.length < genSales.length)
+    val genFactual = ListingGenV2.description(genInp, ListingGenV2.TONE_FACTUAL, "")
+    check("generator v2: ton rzeczowy z faktami", genFactual.contains("Rozmiar: M"))
+    check("generator v2: wymiary sukienki",
+        ListingGenV2.dimensionHints("Ubrania damskie").any { it.contains("długość") })
+    check("generator v2: wymiary butow = wkladka",
+        ListingGenV2.dimensionHints("Buty").any { it.contains("wkładki") })
+    check("generator v2: rozbudowane, podstawa darmowa",
+        Features.isExtended("generator_v2") && !Features.isExtended("generator_podstawowy"))
+
+    // --- v1.4 rozbudowane: plan akcji dla zalegajacych ---
+    val staleNow14 = date(2026, 12, 12)
+    val staleItems = listOf(
+        Item(name = "Zalega 40d", status = Status.LISTED, listPrice = 100.0,
+            buyPrice = 30.0, listedAt = date(2026, 11, 2)),
+        Item(name = "Zalega 20d", status = Status.LISTED, listPrice = 50.0,
+            buyPrice = 45.0, listedAt = date(2026, 11, 22)),
+        Item(name = "Swieza", status = Status.LISTED, listPrice = 50.0,
+            listedAt = date(2026, 12, 10)),
+        Item(name = "Sprzedana", status = Status.DONE, listPrice = 50.0,
+            listedAt = date(2026, 10, 1), soldAt = date(2026, 12, 1))
+    )
+    val stalePlan14 = StalePlan.plan(staleItems, staleNow14)
+    check("plan zalegajacych: tylko zalegajace >14d, najstarsze pierwsze",
+        stalePlan14.size == 2 && stalePlan14.first().item.name == "Zalega 40d")
+    check("plan zalegajacych: akcje obniz/odswiez/zestaw/Podbicie",
+        stalePlan14.first().actions.size == 4 &&
+            stalePlan14.first().actions[0].startsWith("Obniż") &&
+            stalePlan14.first().actions.any { it.contains("zestaw") } &&
+            stalePlan14.first().actions.any { it.contains("Podbicie") })
+    check("plan zalegajacych: nie ponizej kosztow",
+        stalePlan14.all { it.advice.suggestedPrice >= it.item.totalCosts - 0.005 })
+    check("plan zalegajacych: rozbudowane, ostrzezenie darmowe w kodzie",
+        Features.isExtended("plan_akcji_zalegajacych"))
+
+    // --- v1.4 zasady: nic darmowego nie stalo sie rozbudowane ---
+    check("zasady: kopia/import/kasowanie nigdy za reklame",
+        FeaturesV14.NEVER_GATED.all { !Features.isExtended(it) } &&
+            !Features.isExtended("kopia_zapasowa") &&
+            !Features.isExtended("import_csv"))
+    check("zasady: terminy/widzet/kalkulator/ocena/magazyn/zdjecia darmowe",
+        listOf("przypomnienia_wysylki", "widzet_wysylek", "kalkulator_podstawowy",
+            "ocena_oferty", "magazyn_bez_limitu", "zdjecia_rzeczy")
+            .all { !Features.isExtended(it) })
+    check("zasady: nowe darmowe F1-F10 nie sa rozbudowane",
+        FeaturesV14.FREE_NEW.all { !Features.isExtended(it) && it in Features.FREE })
+    check("zasady: nowe rozbudowane sa w EXTENDED",
+        FeaturesV14.EXTENDED_NEW.all { Features.isExtended(it) })
+
     println()
     println("WYNIK: $ok OK / $fail FAIL")
     if (fail > 0) kotlin.system.exitProcess(1)
