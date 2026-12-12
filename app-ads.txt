@@ -1,1 +1,4 @@
 google.com, pub-2505848182864218, DIRECT, f08c47fec0942fa0
+# Start.io: uzupelnij seller/account ID z panelu Start.io (App ID 211603624
+# to NIE seller ID). Po ustaleniu odkomentuj i wpisz wlasciwy identyfikator:
+# start.io, TUTAJ_SELLER_ID_STARTIO, DIRECT

@@ -245,6 +245,98 @@ fun main() {
     eq("zestaw rabat przycięty", BundleCalc.totalAfterDiscount(listOf(100.0), 150.0), 0.0)
     eq("zestaw pusty", BundleCalc.totalAfterDiscount(emptyList(), 10.0), 0.0)
 
+    // --- ocena oferty (v1.1) ---
+    val mega = OfferEval.evaluate(offerPrice = 40.0, shopPrice = 200.0,
+        condition = "Bardzo dobry", costs = 5.0)
+    eq("ocena: widełki dół 40% sklepu", mega.suggestedLow, 80.0)
+    eq("ocena: widełki góra 60% sklepu", mega.suggestedHigh, 120.0)
+    eq("ocena: środek widełek", mega.suggestedMid, 100.0)
+    eq("ocena: zysk z odsprzedaży", mega.profit, 55.0)
+    eq("ocena: ROI", mega.roiPct ?: -1.0, 137.5)
+    eq("ocena: rabat vs sklep", mega.discountPct ?: -1.0, 80.0)
+    eq("ocena: maks. cena zakupu dla zysku 30", mega.maxBuyPrice, 65.0)
+    check("ocena: werdykt Mega okazja", mega.verdict == "Mega okazja")
+    val dobra = OfferEval.evaluate(60.0, 200.0, "Bardzo dobry", 5.0)
+    check("ocena: werdykt Dobra cena", dobra.verdict == "Dobra cena")
+    val slaba = OfferEval.evaluate(95.0, 200.0, "Bardzo dobry", 5.0)
+    check("ocena: werdykt Słaby interes", slaba.verdict == "Słaby interes")
+    val nowa = OfferEval.evaluate(50.0, 100.0, "Nowy z metką", 0.0)
+    eq("ocena: nowa 60-80% środek", nowa.suggestedMid, 70.0)
+    val pusta = OfferEval.evaluate(0.0, 0.0, "Dobry")
+    check("ocena: brak danych -> prośba o ceny", pusta.verdict.contains("Wpisz"))
+    check("ocena oferty za darmo", Features.canUse("ocena_oferty", 0, t0))
+    check("przypomnienia za darmo", Features.canUse("przypomnienia_wysylki", 0, t0))
+
+    // --- plan przypomnień wysyłki (v1.1) ---
+    val soldFri = date(2026, 12, 11) // piątek
+    val times = ReminderPlan.reminderTimes(soldFri, soldFri)
+    check("przypomnienia: dwa czasy", times.size == 2)
+    check("przypomnienia: rosnąco", times[0] < times[1])
+    val dl = ShipDeadline.deadline(soldFri)
+    val calDl = java.util.Calendar.getInstance().apply { timeInMillis = times[1] }
+    val calDeadline = java.util.Calendar.getInstance().apply { timeInMillis = dl }
+    check("przypomnienie w dniu terminu o 9:00",
+        calDl.get(java.util.Calendar.DAY_OF_YEAR) == calDeadline.get(java.util.Calendar.DAY_OF_YEAR) &&
+            calDl.get(java.util.Calendar.HOUR_OF_DAY) == 9)
+    check("przypomnienia po terminie: pusto",
+        ReminderPlan.reminderTimes(soldFri, dl + 2 * day).isEmpty())
+    check("przypomnienia bez sprzedaży: pusto",
+        ReminderPlan.reminderTimes(0, soldFri).isEmpty())
+
+    // --- waterfall reklam: Start.io glownie, AdMob zapasowo (v1.1.1) ---
+    check("waterfall: Start.io przed AdMob",
+        AdWaterfall.order(true, true) ==
+            listOf(AdWaterfall.Source.STARTIO, AdWaterfall.Source.ADMOB))
+    check("waterfall: tylko Start.io",
+        AdWaterfall.order(true, false) == listOf(AdWaterfall.Source.STARTIO))
+    check("waterfall: tylko AdMob",
+        AdWaterfall.order(false, true) == listOf(AdWaterfall.Source.ADMOB))
+    check("waterfall: brak zrodel", AdWaterfall.order(false, false).isEmpty())
+
+    // --- bramka nagrody: tylko po ukonczeniu, dokladnie raz ---
+    val gate1 = RewardGate()
+    check("nagroda po ukonczeniu reklamy", gate1.onVideoCompleted() && gate1.rewarded)
+    check("nagroda nie przyznawana drugi raz", !gate1.onVideoCompleted())
+    val gate2 = RewardGate()
+    gate2.onClosedWithoutReward()
+    check("zamkniecie przed koncem: brak nagrody",
+        !gate2.rewarded && !gate2.onVideoCompleted() && !gate2.onSourceUnavailable())
+    val gate3 = RewardGate()
+    check("blad zrodla: mozna probowac nastepne", gate3.onSourceUnavailable())
+    check("po bledzie nagroda z nastepnego zrodla", gate3.onVideoCompleted() && gate3.rewarded)
+
+    // --- zgoda TCF na personalizacje (flaga pas dla Start.io) ---
+    check("zgoda: cele 1/3/4 = personalizacja",
+        AdConsent.personalizedFromTcf("1011000000", false))
+    check("zgoda: brak celu 3 = brak personalizacji",
+        !AdConsent.personalizedFromTcf("1001000000", false))
+    check("zgoda: odmowa = brak personalizacji",
+        !AdConsent.personalizedFromTcf("0000000000", false))
+    check("zgoda: brak ciagu TCF = brak personalizacji",
+        !AdConsent.personalizedFromTcf(null, false))
+    check("zgoda: poza EOG niewymagana",
+        AdConsent.personalizedFromTcf(null, true))
+
+    // --- limity interstitiala: 1/5 min, 3/dzien ---
+    val capT0 = 1_700_000_000_000L
+    var cap = InterstitialCap.State()
+    check("interstitial: pierwszy dozwolony",
+        InterstitialCap.canShow(cap, capT0, "2026-12-12"))
+    cap = InterstitialCap.recordShown(cap, capT0, "2026-12-12")
+    check("interstitial: blokada przed 5 minutami",
+        !InterstitialCap.canShow(cap, capT0 + 4 * 60_000L, "2026-12-12"))
+    check("interstitial: dozwolony po 5 minutach",
+        InterstitialCap.canShow(cap, capT0 + 5 * 60_000L, "2026-12-12"))
+    cap = InterstitialCap.recordShown(cap, capT0 + 6 * 60_000L, "2026-12-12")
+    cap = InterstitialCap.recordShown(cap, capT0 + 12 * 60_000L, "2026-12-12")
+    check("interstitial: limit 3 dziennie",
+        !InterstitialCap.canShow(cap, capT0 + 30 * 60_000L, "2026-12-12"))
+    check("interstitial: nastepny dzien odblokowuje",
+        InterstitialCap.canShow(cap, capT0 + 30 * 60_000L, "2026-12-13"))
+    check("interstitial: wylaczony w konfiguracji",
+        !InterstitialCap.canShow(InterstitialCap.State(), capT0, "2026-12-12",
+            enabled = false))
+
     println()
     println("WYNIK: $ok OK / $fail FAIL")
     if (fail > 0) kotlin.system.exitProcess(1)

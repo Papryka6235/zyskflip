@@ -13,6 +13,8 @@ NS = {"m": "http://maven.apache.org/POM/4.0.0"}
 WANTED = [
     ("com.google.android.gms", "play-services-ads", "25.5.0"),
     ("com.google.android.ump", "user-messaging-platform", "4.0.0"),
+    # Start.io (glowne zrodlo reklam w APK z GitHuba, AdMob jako fallback).
+    ("com.startapp", "inapp-sdk", "5.5.2"),
 ]
 
 def fetch(url):

@@ -60,6 +60,8 @@ w najnowszym wydaniu, w sekcji **Assets**, jest plik `zyskflip.apk` do pobrania.
 ### ✅ Za darmo zawsze, bez limitu
 
 - 🧮 **Kalkulator zysku** — zysk na czysto, marża, ROI i podgląd kosztu kupującego
+- 🎯 **Ocena oferty** — wpisz cenę znalezionej oferty i cenę sklepową, a aplikacja powie: Mega okazja / Dobra cena / Słaby interes i policzy zysk z odsprzedaży
+- 🔔 **Przypomnienia o wysyłce** — powiadomienie dzień przed terminem nadania paczki i w dniu terminu
 - 📦 **Magazyn rzeczy bez limitu** — statusy Vinted (Do przygotowania /
   Wystawione / Sprzedane – do wysyłki / Wysłane / Zakończone), terminy
   nadania paczki, oznaczenia zalegających ogłoszeń (>14 i >30 dni)
@@ -70,8 +72,8 @@ w najnowszym wydaniu, w sekcji **Assets**, jest plik `zyskflip.apk` do pobrania.
 
 ### 🔓 Rozbudowane dane — po reklamie z nagrodą na 24 godziny
 
-Jedna obejrzana reklama (tylko po Twoim tapnięciu, bez banerów
-i wyskakujących reklam) odblokowuje na 24 godziny:
+Jedna obejrzana reklama z nagrodą (tylko po Twoim tapnięciu)
+odblokowuje na 24 godziny:
 
 - 📊 statystyki szczegółowe z wykresem zysku wg miesięcy i kategorii
 - 🤝 symulator negocjacji (-10/-20/-30%) i obniżek cen
@@ -115,8 +117,11 @@ i w pliku `zyskflip.apk.sha256` przy wydaniu.
 ## Prywatność
 
 - Bez konta; rzeczy i ustawienia zostają lokalnie na telefonie
-- Reklamy z nagrodą Google AdMob tylko po Twoim tapnięciu; Google może
-  przetwarzać identyfikator reklamowy urządzenia
+- Reklamy Start.io (zapasowo Google AdMob): z nagrodą tylko po Twoim
+  tapnięciu, dyskretny banner na dole Pulpitu i Więcej, oznaczone reklamy
+  w liście rzeczy i rzadko reklama pełnoekranowa po zakończonej akcji
+  (maks. 1 na 5 minut i 3 dziennie); dostawcy reklam mogą przetwarzać
+  identyfikator reklamowy urządzenia i adres IP
 - Zgoda RODO (UMP) przed pierwszą reklamą; zmiana zgody:
   Więcej → Ustawienia prywatności reklam
 - Usunięcie wszystkich danych: Więcej → Usuń wszystkie moje dane
@@ -137,16 +142,18 @@ obowiązkową opłatę Vinted (zwykle 5% + 2,90 zł) i wysyłkę. Kalkulator
 pokazuje tę sumę, bo wpływa na atrakcyjność ceny.
 
 **Reklama się nie ładuje — co robić?**
-Sprawdź internet i spróbuj później. Nowa aplikacja może potrzebować
-weryfikacji app-ads.txt i przeglądu Google, więc pierwsze reklamy mogą
-być ograniczone. Klasyczne dane działają dalej za darmo.
+Sprawdź internet i spróbuj później. Reklamy dostarcza Start.io, a zapasowo
+Google AdMob — czasem żadna sieć nie ma reklamy dla Twojego regionu.
+Klasyczne dane działają dalej za darmo.
 
 **Czy moje dane są wysyłane na serwer?**
 Nie. Rzeczy i ustawienia zostają na telefonie. Jedyny ruch sieciowy to
-reklama Google AdMob po Twoim tapnięciu.
+reklama z nagrodą (Start.io / Google AdMob) po Twoim tapnięciu.
 
 ## Roadmapa
 
+- **v1.1.1** — poprawka wyśrodkowania ikon i kolorowych kafelków ikon
+- **v1.1** — nowy czarno-złoty wygląd premium, ocena oferty, przypomnienia o wysyłce
 - **v1.0** — kalkulator, magazyn, generator, statystyki, rozbudowane dane
   za reklamę z nagrodą (24 h)
 - dalej — powiadomienia o terminach wysyłki, raport miesięczny,

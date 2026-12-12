@@ -643,11 +643,101 @@ object Unlock {
     }
 }
 
+/**
+ * Wybor zrodla reklamy z nagroda (waterfall): Start.io jako glowne zrodlo
+ * w APK z GitHuba (AdMob nie serwuje reklam do niezweryfikowanej aplikacji
+ * spoza Google Play), AdMob jako zapasowe. Kolejnosc jest czysta logika,
+ * testowana jednostkowo.
+ */
+object AdWaterfall {
+    enum class Source { STARTIO, ADMOB }
+
+    fun order(startIoEnabled: Boolean, admobEnabled: Boolean): List<Source> {
+        val out = mutableListOf<Source>()
+        if (startIoEnabled) out += Source.STARTIO
+        if (admobEnabled) out += Source.ADMOB
+        return out
+    }
+}
+
+/**
+ * Bramka nagrody: nagroda przyznawana DOKLADNIE RAZ i tylko po callbacku
+ * ukonczenia reklamy (onVideoCompleted / onUserEarnedReward). Zamkniecie
+ * reklamy przed koncem, blad ladowania i podwojne callbacki nie przyznaja
+ * nagrody. Czysta logika - testowana jednostkowo.
+ */
+class RewardGate {
+    var rewarded: Boolean = false
+        private set
+    var finished: Boolean = false
+        private set
+
+    /** Callback ukonczenia reklamy. true = nagrode nalezy przyznac teraz. */
+    fun onVideoCompleted(): Boolean {
+        if (finished) return false
+        finished = true
+        rewarded = true
+        return true
+    }
+
+    /** Reklama wyswietlona i zamknieta przed koncem: brak nagrody, brak fallbacku. */
+    fun onClosedWithoutReward() {
+        finished = true
+    }
+
+    /** Zrodlo niedostepne (blad ladowania/wyswietlenia): mozna probowac nastepne. */
+    fun onSourceUnavailable(): Boolean = !finished
+}
+
+/**
+ * Zgoda na personalizacje reklam z ciagu IAB TCF (UMP zapisuje
+ * IABTCF_PurposeConsents w SharedPreferences). Personalizacja tylko przy
+ * zgodach na cele 1 (przechowywanie/dostep), 3 (profil) i 4 (wybor
+ * spersonalizowanych reklam). Poza EOG zgoda UMP nie jest wymagana.
+ */
+object AdConsent {
+    fun personalizedFromTcf(purposeConsents: String?, consentNotRequired: Boolean): Boolean {
+        if (consentNotRequired) return true
+        val s = purposeConsents ?: return false
+        fun purpose(n: Int): Boolean = s.length >= n && s[n - 1] == '1'
+        return purpose(1) && purpose(3) && purpose(4)
+    }
+}
+
+/**
+ * Limity reklamy pelnoekranowej (interstitial Start.io): maks. 1 na 5 minut
+ * i maks. 3 dziennie, tylko po zakonczonej akcji uzytkownika. Czysta logika
+ * z wstrzykiwanym czasem i kluczem dnia - testowana jednostkowo.
+ */
+object InterstitialCap {
+    const val MIN_INTERVAL_MS = 5L * 60 * 1000
+    const val MAX_PER_DAY = 3
+
+    /** Stan zapisywany w preferencjach: ostatni pokaz, dzien, licznik dnia. */
+    data class State(val lastShownMs: Long = 0L, val dayKey: String = "",
+                     val countToday: Int = 0)
+
+    fun canShow(state: State, now: Long, todayKey: String,
+                enabled: Boolean = true): Boolean {
+        if (!enabled) return false
+        if (state.lastShownMs > 0 && now - state.lastShownMs < MIN_INTERVAL_MS) return false
+        val count = if (state.dayKey == todayKey) state.countToday else 0
+        return count < MAX_PER_DAY
+    }
+
+    /** Nowy stan po faktycznym wyswietleniu reklamy. */
+    fun recordShown(state: State, now: Long, todayKey: String): State {
+        val count = if (state.dayKey == todayKey) state.countToday else 0
+        return State(lastShownMs = now, dayKey = todayKey, countToday = count + 1)
+    }
+}
+
 /** Podzial funkcji: klasyczne (darmowe) vs rozbudowane (po reklamie z nagroda). */
 object Features {
     val FREE = listOf(
         "kalkulator_podstawowy", "magazyn_bez_limitu", "generator_podstawowy",
-        "checklisty", "szablony_podstawowe", "statystyki_pulpit"
+        "checklisty", "szablony_podstawowe", "statystyki_pulpit", "ocena_oferty",
+        "przypomnienia_wysylki"
     )
     val EXTENDED = listOf(
         "statystyki_szczegolowe", "symulator_negocjacji", "symulator_obnizek",
@@ -665,5 +755,76 @@ object BundleCalc {
     fun totalAfterDiscount(prices: List<Double>, discountPct: Double): Double {
         val sum = prices.sumOf { max(0.0, it) }
         return sum * (1.0 - discountPct.coerceIn(0.0, 100.0) / 100.0)
+    }
+}
+
+// ---------------------------------------------------------------- ocena oferty (v1.1)
+
+/**
+ * Bezpieczna "Ocena oferty": uzytkownik recznie wpisuje cene znalezionej
+ * oferty, cene sklepowa, stan i koszty. Aplikacja niczego nie pobiera
+ * z Vinted (bez scrapingu i bez API) - ocenia tylko wpisane liczby.
+ */
+data class OfferEvalResult(
+    val suggestedLow: Double,    // widełki ceny odsprzedaży wg stanu
+    val suggestedHigh: Double,
+    val suggestedMid: Double,    // środek widełek = zakładana cena odsprzedaży
+    val profit: Double,          // zysk z odsprzedaży po kosztach
+    val roiPct: Double?,         // zysk / cena oferty
+    val discountPct: Double?,    // o ile % oferta jest tańsza od ceny sklepowej
+    val maxBuyPrice: Double,     // maks. cena zakupu dla docelowego zysku
+    val verdict: String          // Mega okazja / Dobra cena / Słaby interes
+)
+
+object OfferEval {
+    fun evaluate(
+        offerPrice: Double,
+        shopPrice: Double,
+        condition: String,
+        costs: Double = 0.0,
+        targetProfit: Double = 30.0
+    ): OfferEvalResult {
+        val offer = max(0.0, offerPrice)
+        val shop = max(0.0, shopPrice)
+        val own = max(0.0, costs)
+        val (lo, hi) = Calc.suggestedRange(shop, condition)
+        val mid = (lo + hi) / 2.0
+        val profit = mid - offer - own
+        val roi = if (offer > 0) profit / offer * 100.0 else null
+        val discount = if (shop > 0) (1.0 - offer / shop) * 100.0 else null
+        val maxBuy = max(0.0, mid - own - max(0.0, targetProfit))
+        val verdict = when {
+            shop <= 0 || offer <= 0 -> "Wpisz cenę oferty i cenę sklepową"
+            profit >= 40 && (roi ?: 0.0) >= 60 -> "Mega okazja"
+            profit >= 15 && (roi ?: 0.0) >= 25 -> "Dobra cena"
+            else -> "Słaby interes"
+        }
+        return OfferEvalResult(lo, hi, mid, profit, roi, discount, maxBuy, verdict)
+    }
+}
+
+// ---------------------------------------------------------------- przypomnienia wysyłki (v1.1)
+
+/**
+ * Plan lokalnych przypomnien o terminie nadania paczki (bez serwera):
+ * dzien przed terminem o 9:00 i w dniu terminu o 9:00.
+ * Zwraca tylko przyszle czasy; pusta lista = brak przypomnien.
+ */
+object ReminderPlan {
+    fun reminderTimes(soldAt: Long, now: Long = System.currentTimeMillis()): List<Long> {
+        val deadline = ShipDeadline.deadline(soldAt)
+        if (deadline <= 0) return emptyList()
+        val times = mutableListOf<Long>()
+        for (daysBefore in listOf(1, 0)) {
+            val cal = Calendar.getInstance()
+            cal.timeInMillis = deadline
+            cal.add(Calendar.DAY_OF_YEAR, -daysBefore)
+            cal.set(Calendar.HOUR_OF_DAY, 9)
+            cal.set(Calendar.MINUTE, 0)
+            cal.set(Calendar.SECOND, 0)
+            cal.set(Calendar.MILLISECOND, 0)
+            if (cal.timeInMillis > now) times += cal.timeInMillis
+        }
+        return times
     }
 }

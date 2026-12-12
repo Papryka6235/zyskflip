@@ -29,25 +29,35 @@ object GoogleRewardedProvider : AdsConfig.RewardedAdProvider {
     private var rewardedAd: RewardedAd? = null
     private var loading = false
 
-    /** Zgoda UMP/RODO (EOG) + inicjalizacja SDK. Wolane przy pierwszym uzyciu. */
-    fun ensureConsentAndInit(activity: Activity, onReady: () -> Unit) {
+    /**
+     * Zgoda UMP/RODO (EOG) + inicjalizacja SDK AdMob. onReady dostaje
+     * informacje, czy uzytkownik zgodzil sie na personalizacje reklam
+     * (cele TCF 1/3/4); waterfall przekazuje ja Start.io jako flage "pas".
+     * Odmowa = reklamy niespersonalizowane w obu sieciach.
+     */
+    fun ensureConsentAndInit(activity: Activity, onReady: (personalized: Boolean) -> Unit) {
         val params = ConsentRequestParameters.Builder().build()
         val consentInfo: ConsentInformation =
             UserMessagingPlatform.getConsentInformation(activity)
+        fun done() {
+            initSdk(activity)
+            val notRequired = consentInfo.consentStatus ==
+                ConsentInformation.ConsentStatus.NOT_REQUIRED
+            val purposes = activity
+                .getSharedPreferences(activity.packageName + "_preferences", Context.MODE_PRIVATE)
+                .getString("IABTCF_PurposeConsents", null)
+            onReady(AdConsent.personalizedFromTcf(purposes, notRequired))
+        }
         consentInfo.requestConsentInfoUpdate(
             activity, params,
             {
                 UserMessagingPlatform.loadAndShowConsentFormIfRequired(activity) { formError ->
                     // Blad formularza zgody nie blokuje aplikacji; SDK sam
                     // ograniczy personalizacje zgodnie ze statusem zgody.
-                    initSdk(activity)
-                    onReady()
+                    done()
                 }
             },
-            {
-                initSdk(activity)
-                onReady()
-            }
+            { done() }
         )
     }
 
@@ -59,7 +69,7 @@ object GoogleRewardedProvider : AdsConfig.RewardedAdProvider {
     }
 
     private fun preload(activity: Activity) {
-        if (rewardedAd != null || loading || !AdsConfig.adsActive) return
+        if (rewardedAd != null || loading || !AdsConfig.admobActive) return
         loading = true
         RewardedAd.load(
             activity,
@@ -90,7 +100,7 @@ object GoogleRewardedProvider : AdsConfig.RewardedAdProvider {
     }
 
     override fun show(activity: Activity, onReward: () -> Unit, onUnavailable: () -> Unit) {
-        if (!AdsConfig.adsActive) {
+        if (!AdsConfig.admobActive) {
             onUnavailable()
             return
         }

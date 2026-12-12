@@ -39,7 +39,14 @@ def main():
             removed_perm.add(el.get(q(ANDROID, "name")))
             root.remove(el)
     seen_perm = {el.get(q(ANDROID, "name")) for el in root.findall("uses-permission")} | removed_perm
-    seen_app = {(el.tag, el.get(q(ANDROID, "name"))) for el in app_el}
+    # Wpisy <application> z tools:node="remove" (np. StartAppInitProvider):
+    # usuwamy z manifestu aplikacji i blokujemy doklejenie z bibliotek.
+    seen_app = set()
+    for el in list(app_el):
+        key = (el.tag, el.get(q(ANDROID, "name")))
+        seen_app.add(key)
+        if el.get(q(TOOLS, "node")) == "remove":
+            app_el.remove(el)
     queries_el = root.find("queries")
 
     for aar in aars:
