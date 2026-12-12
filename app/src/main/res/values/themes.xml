@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.ZyskFlip" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0A1930</item>
+        <item name="android:statusBarColor">#0A1930</item>
+        <item name="android:navigationBarColor">#0D2142</item>
+        <item name="android:colorAccent">#22C55E</item>
+        <item name="android:fontFamily">sans</item>
+    </style>
+</resources>

@@ -1,0 +1,17 @@
+# Android / Gradle
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+
+# Klucze i sekrety — NIGDY do repozytorium
+*.keystore
+*.jks
+signing.properties
+keystore-info.txt
+build-manual/
+
+# System
+.DS_Store
